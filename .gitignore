@@ -1,3 +1,22 @@
+# Secrets: never commit real environment files
 .env
+.env.*
+!.env.example
+
+# Dependencies
 node_modules/
+
+# Project notes for Claude Code (kept local on purpose)
 CLAUDE.md
+
+# Build and test output
+dist/
+coverage/
+.vitest/
+
+# Logs
+*.log
+
+# OS junk files
+.DS_Store
+Thumbs.db
