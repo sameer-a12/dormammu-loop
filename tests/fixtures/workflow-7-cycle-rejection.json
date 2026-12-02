@@ -1,0 +1,14 @@
+{
+  "name": "Cycle Rejection",
+  "description": "Demo workflow 7: A -> B -> C -> A is a cycle and must be rejected on save.",
+  "nodes": [
+    { "id": "A", "type": "transform" },
+    { "id": "B", "type": "transform" },
+    { "id": "C", "type": "transform" }
+  ],
+  "edges": [
+    { "source": "A", "target": "B" },
+    { "source": "B", "target": "C" },
+    { "source": "C", "target": "A" }
+  ]
+}
