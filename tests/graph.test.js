@@ -214,3 +214,50 @@ describe('buildGraph: error type, no mutation, order', () => {
     expect(g.parents.get('D')).toEqual(['A', 'C', 'B']);
   });
 });
+
+describe('edge branch labels (Milestone 4)', () => {
+  const branchEdge = (source, target, branch) => ({ source, target, branch });
+
+  it('accepts an edge whose "branch" is a non-empty string', () => {
+    const errors = validateGraph({
+      nodes: [node('C'), node('T'), node('F')],
+      edges: [branchEdge('C', 'T', 'true'), branchEdge('C', 'F', 'false')],
+    });
+    expect(errors).toEqual([]);
+  });
+
+  it('rejects a "branch" that is empty or not a string', () => {
+    const errors = validateGraph({
+      nodes: [node('C'), node('T'), node('F')],
+      edges: [branchEdge('C', 'T', ''), branchEdge('C', 'F', 1)],
+    });
+    expect(errors).toEqual([
+      'edges[0]: "branch" must be a non-empty string',
+      'edges[1]: "branch" must be a non-empty string',
+    ]);
+  });
+
+  it('builds incomingEdges with branch null when the edge has no label', () => {
+    const g = buildGraph({
+      nodes: [node('M', 'manual'), node('C'), node('T'), node('J')],
+      edges: [edge('M', 'C'), branchEdge('C', 'T', 'true'), edge('T', 'J'), branchEdge('C', 'J', 'false')],
+    });
+    expect(toObj(g.incomingEdges)).toEqual({
+      M: [],
+      C: [{ source: 'M', branch: null }],
+      T: [{ source: 'C', branch: 'true' }],
+      J: [
+        { source: 'T', branch: null },
+        { source: 'C', branch: 'false' },
+      ],
+    });
+  });
+
+  it('rejects both branches into the same node as a duplicate edge', () => {
+    const errors = validateGraph({
+      nodes: [node('C'), node('X')],
+      edges: [branchEdge('C', 'X', 'true'), branchEdge('C', 'X', 'false')],
+    });
+    expect(errors).toEqual(['edges[1]: duplicate edge "C" -> "X"']);
+  });
+});

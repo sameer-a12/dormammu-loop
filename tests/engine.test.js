@@ -286,7 +286,7 @@ describe('engine: running', () => {
 
     for (const nodeRun of Object.values(nodeRuns)) {
       expect(Object.keys(nodeRun).sort()).toEqual(
-        ['error', 'finishedAt', 'input', 'output', 'startedAt', 'state'],
+        ['branch', 'error', 'finishedAt', 'input', 'output', 'startedAt', 'state'],
       );
     }
     expect(nodeRuns.m.startedAt).toBeInstanceOf(Date);
@@ -444,5 +444,329 @@ describe('engine: failures and skipping', () => {
     const err = await rejection(run(graph, { extraExecutors: { broken } }));
     expect(err.message).toBe('engine bug in shouldSkip');
     expect(broken.execute).not.toHaveBeenCalled();
+  });
+});
+
+
+
+const branchEdge = (source, target, branch) => ({ source, target, branch });
+
+const pick = {
+  branches: ['true', 'false'],
+  execute: (input, config) => ({ branch: config.pick, output: input }),
+};
+
+const badPick = {
+  branches: ['true', 'false'],
+  execute: (input, config) => config.result,
+};
+
+const join = {
+  minParents: 2,
+  shouldSkip: (node, parentRuns) => !parentRuns.some((r) => r.followed),
+  execute: (input, config, context) => ({ followed: context.parents.filter((p) => p.followed).map((p) => p.nodeId) }),
+};
+const branchExecutors = { pick, badPick, join };
+
+function ifElseGraph(choice) {
+  return {
+    nodes: [
+      node('m', 'manual'),
+      node('c', 'pick', { pick: choice }),
+      node('yes', 'echo'),
+      node('yesChild', 'echo'),
+      node('no', 'echo'),
+    ],
+    edges: [
+      edge('m', 'c'),
+      branchEdge('c', 'yes', 'true'),
+      edge('yes', 'yesChild'),
+      branchEdge('c', 'no', 'false'),
+    ],
+  };
+}
+
+describe('engine: branching nodes', () => {
+  it('runs the chosen branch with the unwrapped output and skips the other side', async () => {
+    const result = await run(ifElseGraph('false'), {
+      input: { temp: 30 },
+      extraExecutors: branchExecutors,
+    });
+    expect(result.status).toBe('success');
+    expect(result.nodeRuns.c).toMatchObject({ state: 'success', branch: 'false', output: { temp: 30 } });
+    expect(result.nodeRuns.no).toMatchObject({ state: 'success', input: { temp: 30 } });
+    expect(result.nodeRuns.yes.state).toBe('skipped');
+    expect(result.nodeRuns.yesChild.state).toBe('skipped');
+  });
+
+  it('picks the other branch when the choice changes', async () => {
+    const result = await run(ifElseGraph('true'), { input: { temp: 38 }, extraExecutors: branchExecutors });
+    expect(result.status).toBe('success');
+    expect(result.nodeRuns.yes.state).toBe('success');
+    expect(result.nodeRuns.yesChild.state).toBe('success');
+    expect(result.nodeRuns.no.state).toBe('skipped');
+  });
+
+  it('if without else: only a "true" edge, picks "false" -> child skipped, run success', async () => {
+    const graph = {
+      nodes: [node('m', 'manual'), node('c', 'pick', { pick: 'false' }), node('yes', 'echo')],
+      edges: [edge('m', 'c'), branchEdge('c', 'yes', 'true')],
+    };
+    const result = await run(graph, { extraExecutors: branchExecutors });
+    expect(result.status).toBe('success');
+    expect(result.nodeRuns.c).toMatchObject({ state: 'success', branch: 'false', error: null });
+    expect(result.nodeRuns.yes.state).toBe('skipped');
+  });
+
+  it.each([
+    { label: 'an undeclared branch', value: { branch: 'maybe', output: {} }, msg: /undeclared branch "maybe"/ },
+    { label: 'no branch', value: { output: {} }, msg: /returned no "branch"/ },
+    { label: 'a non-object result', value: 'true', msg: /must return \{ branch, output \}/ },
+    { label: 'null', value: null, msg: /must return \{ branch, output \}/ },
+  ])('a bad branch result ($label) fails the node; the run resolves "failed"', async ({ value, msg }) => {
+    const graph = {
+      nodes: [
+        node('m', 'manual'),
+        node('c', 'badPick', { result: value }),
+        node('yes', 'echo'),
+        node('no', 'echo'),
+      ],
+      edges: [edge('m', 'c'), branchEdge('c', 'yes', 'true'), branchEdge('c', 'no', 'false')],
+    };
+    const result = await run(graph, { extraExecutors: branchExecutors });
+    expect(result.status).toBe('failed');
+    expect(result.nodeRuns.c.state).toBe('failed');
+    expect(result.nodeRuns.c.error.message).toMatch(msg);
+    expect(result.nodeRuns.c.branch).toBeNull();
+    expect(result.nodeRuns.yes.state).toBe('skipped');
+    expect(result.nodeRuns.no.state).toBe('skipped');
+  });
+
+  it('a branching node that throws keeps branch null', async () => {
+    const throwingPick = {
+      branches: ['true', 'false'],
+      execute: () => {
+        throw new Error('cannot decide');
+      },
+    };
+    const graph = {
+      nodes: [node('m', 'manual'), node('c', 'throwingPick'), node('yes', 'echo')],
+      edges: [edge('m', 'c'), branchEdge('c', 'yes', 'true')],
+    };
+    const result = await run(graph, { extraExecutors: { throwingPick } });
+    expect(result.nodeRuns.c).toMatchObject({ state: 'failed', branch: null, output: null });
+  });
+
+  it('a join after an if/else runs, because its custom shouldSkip sees "followed"', async () => {
+    const graph = {
+      nodes: [
+        node('m', 'manual'),
+        node('c', 'pick', { pick: 'true' }),
+        node('yes', 'echo'),
+        node('no', 'echo'),
+        node('j', 'join'),
+      ],
+      edges: [
+        edge('m', 'c'),
+        branchEdge('c', 'yes', 'true'),
+        branchEdge('c', 'no', 'false'),
+        edge('yes', 'j'),
+        edge('no', 'j'),
+      ],
+    };
+    const result = await run(graph, { extraExecutors: branchExecutors });
+    expect(result.status).toBe('success');
+    expect(result.nodeRuns.no.state).toBe('skipped');
+    expect(result.nodeRuns.j.state).toBe('success');
+    expect(result.nodeRuns.j.output).toEqual({ followed: ['yes'] });
+  });
+
+  it('"followed" is false on the edge of the branch that was NOT picked', async () => {
+    const seen = vi.fn(() => false);
+    const watch = { minParents: 2, shouldSkip: seen, execute: () => ({}) };
+    const graph = {
+      nodes: [node('m', 'manual'), node('c', 'pick', { pick: 'true' }), node('t', 'echo'), node('j', 'watch')],
+      edges: [edge('m', 'c'), branchEdge('c', 't', 'true'), edge('t', 'j'), branchEdge('c', 'j', 'false')],
+    };
+    await run(graph, { extraExecutors: { ...branchExecutors, watch } });
+    const parentRuns = seen.mock.calls[0][1];
+    expect(parentRuns.map((r) => [r.nodeId, r.state, r.followed])).toEqual([
+      ['t', 'success', true],
+      ['c', 'success', false],
+    ]);
+  });
+});
+
+describe('engine: checks for branches and minParents', () => {
+  async function checkErrors(graph, extra = branchExecutors) {
+    const err = await rejection(run(graph, { extraExecutors: extra }));
+    expect(err).toBeInstanceOf(GraphValidationError);
+    return err.errors;
+  }
+
+  it('rejects a branch label on an edge from a node that cannot branch', async () => {
+    const errors = await checkErrors({
+      nodes: [node('m', 'manual'), node('a', 'echo'), node('b', 'echo')],
+      edges: [edge('m', 'a'), branchEdge('a', 'b', 'true')],
+    });
+    expect(errors).toEqual(['edge "a" -> "b": has branch "true" but "a" (echo) does not branch']);
+  });
+
+  it('rejects an edge from a branching node that has no label', async () => {
+    const errors = await checkErrors({
+      nodes: [node('m', 'manual'), node('c', 'pick'), node('b', 'echo')],
+      edges: [edge('m', 'c'), edge('c', 'b')],
+    });
+    expect(errors).toEqual(['edge "c" -> "b": needs a "branch" label (one of "true", "false")']);
+  });
+
+  it('rejects an unknown branch label', async () => {
+    const errors = await checkErrors({
+      nodes: [node('m', 'manual'), node('c', 'pick'), node('b', 'echo')],
+      edges: [edge('m', 'c'), branchEdge('c', 'b', 'yes')],
+    });
+    expect(errors).toEqual(['edge "c" -> "b": unknown branch "yes" (allowed: "true", "false")']);
+  });
+
+  it('rejects a node with fewer parents than its type\'s minParents', async () => {
+    const errors = await checkErrors({
+      nodes: [node('m', 'manual'), node('j', 'join')],
+      edges: [edge('m', 'j')],
+    });
+    expect(errors).toEqual(['node "j": type "join" needs at least 2 parents (found 1)']);
+  });
+
+  it('rejects before any node runs', async () => {
+    const spy = { execute: vi.fn(() => ({})) };
+    await checkErrors(
+      {
+        nodes: [node('m', 'manual'), node('s', 'spy'), node('b', 'echo')],
+        edges: [edge('m', 's'), branchEdge('s', 'b', 'true')],
+      },
+      { spy },
+    );
+    expect(spy.execute).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: 'branches: []', bad: { branches: [] } },
+    { label: 'branches: "true"', bad: { branches: 'true' } },
+    { label: 'branches with an empty string', bad: { branches: ['true', ''] } },
+    { label: 'duplicate branches', bad: { branches: ['true', 'true'] } },
+    { label: 'minParents: 0', bad: { minParents: 0 } },
+    { label: 'minParents: 1.5', bad: { minParents: 1.5 } },
+  ])('throws EngineSetupError for a bad declaration ($label)', async ({ bad }) => {
+    const broken = { execute: () => ({}), ...bad };
+    const graph = { nodes: [node('m', 'manual')], edges: [] };
+    const err = await rejection(run(graph, { extraExecutors: { broken } }));
+    expect(err).toBeInstanceOf(EngineSetupError);
+  });
+});
+
+describe('engine: defaultShouldSkip uses "followed"', () => {
+  it('returns true when any parent is not followed', () => {
+    const parentRuns = [
+      { nodeId: 'a', state: 'success', followed: true },
+      { nodeId: 'b', state: 'success', followed: false },
+    ];
+    expect(defaultShouldSkip({}, parentRuns)).toBe(true);
+  });
+
+  it('returns false when all parents are followed', () => {
+    const parentRuns = [
+      { nodeId: 'a', state: 'success', followed: true },
+      { nodeId: 'b', state: 'success', followed: true },
+    ];
+    expect(defaultShouldSkip({}, parentRuns)).toBe(false);
+  });
+});
+
+describe('engine: per-node context (parents, attempt)', () => {
+  it('passes attempt 1 and a parents summary', async () => {
+    let seen;
+    const look = {
+      execute: (input, config, context) => {
+        seen = { attempt: context.attempt, parents: context.parents };
+        return {};
+      },
+    };
+    const graph = {
+      nodes: [node('m', 'manual'), node('bad', 'boom'), node('ok', 'echo'), node('L', 'look')],
+      edges: [edge('m', 'bad'), edge('m', 'ok'), edge('bad', 'L'), edge('ok', 'L')],
+    };
+    const neverSkipLook = { ...look, shouldSkip: () => false };
+    await run(graph, { extraExecutors: { look: neverSkipLook } });
+
+    expect(seen.attempt).toBe(1);
+    expect(seen.parents).toEqual([
+      { nodeId: 'bad', state: 'failed', followed: false, error: { name: 'Error', message: 'boom' } },
+      { nodeId: 'ok', state: 'success', followed: true, error: null },
+    ]);
+  });
+
+  it('the caller\'s context cannot override runId, nodeId, parents or attempt', async () => {
+    let seen;
+    const look = {
+      execute: (input, config, context) => {
+        seen = context;
+        return {};
+      },
+    };
+    const graph = { nodes: [node('m', 'manual'), node('L', 'look')], edges: [edge('m', 'L')] };
+    await runWorkflow(graph, {
+      runId: 'real-run',
+      context: { sleep: noSleep, runId: 'fake', nodeId: 'fake', parents: 'fake', attempt: 99 },
+      registry: { ...executors, look },
+    });
+    expect(seen.runId).toBe('real-run');
+    expect(seen.nodeId).toBe('L');
+    expect(seen.attempt).toBe(1);
+    expect(seen.parents).toEqual([{ nodeId: 'm', state: 'success', followed: true, error: null }]);
+  });
+
+  it('changing context.parents does not change the engine\'s node runs', async () => {
+    const vandal = {
+      execute: (input, config, context) => {
+        context.parents[0].state = 'failed';
+        context.parents[0].followed = false;
+        context.parents.push({ nodeId: 'ghost' });
+        return {};
+      },
+    };
+    const graph = {
+      nodes: [node('m', 'manual'), node('v', 'vandal'), node('after', 'echo')],
+      edges: [edge('m', 'v'), edge('v', 'after')],
+    };
+    const result = await run(graph, { extraExecutors: { vandal } });
+    expect(result.status).toBe('success');
+    expect(result.nodeRuns.m.state).toBe('success');
+    expect(result.nodeRuns.after.state).toBe('success');
+  });
+
+  it('two parallel nodes each see their own parents after an await', async () => {
+    const seen = {};
+    const look = {
+      execute: async (input, config, context) => {
+        const before = context.parents;
+        await flush();
+        seen[context.nodeId] = { parents: context.parents.map((p) => p.nodeId), same: before === context.parents };
+        return {};
+      },
+    };
+    const graph = {
+      nodes: [
+        node('m', 'manual'),
+        node('a', 'echo'),
+        node('b', 'echo'),
+        node('L1', 'look'),
+        node('L2', 'look'),
+      ],
+      edges: [edge('m', 'a'), edge('m', 'b'), edge('a', 'L1'), edge('b', 'L2')],
+    };
+    await run(graph, { extraExecutors: { look } });
+    expect(seen).toEqual({
+      L1: { parents: ['a'], same: true },
+      L2: { parents: ['b'], same: true },
+    });
   });
 });

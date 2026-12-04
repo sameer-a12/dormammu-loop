@@ -75,6 +75,9 @@ export function validateGraph(graph) {
       const targetOk = typeof edge.target === 'string';
       if (!sourceOk) errors.push(`edges[${i}]: "source" must be a string`);
       if (!targetOk) errors.push(`edges[${i}]: "target" must be a string`);
+      if (edge.branch !== undefined && !isNonEmptyString(edge.branch)) {
+        errors.push(`edges[${i}]: "branch" must be a non-empty string`);
+      }
 
       if (nodesOk) {
         if (sourceOk && !nodeIds.has(edge.source)) {
@@ -114,20 +117,23 @@ export function buildGraph(graph) {
   const children = new Map();
   const parents = new Map();
   const inDegree = new Map();
+  const incomingEdges = new Map();
 
-  
+
   for (const node of graph.nodes) {
     nodes.set(node.id, node);
     children.set(node.id, []);
     parents.set(node.id, []);
     inDegree.set(node.id, 0);
+    incomingEdges.set(node.id, []);
   }
 
-  for (const { source, target } of graph.edges) {
+  for (const { source, target, branch } of graph.edges) {
     children.get(source).push(target);
     parents.get(target).push(source);
     inDegree.set(target, inDegree.get(target) + 1);
+    incomingEdges.get(target).push({ source, branch: branch ?? null });
   }
 
-  return { nodes, children, parents, inDegree };
+  return { nodes, children, parents, inDegree, incomingEdges };
 }

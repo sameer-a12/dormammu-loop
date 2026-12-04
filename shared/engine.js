@@ -15,10 +15,17 @@ export class EngineSetupError extends Error {
 const silentLogger = Object.freeze({ info() {}, warn() {}, error() {} });
 const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function quoteList(values) {
+  return values.map((v) => `"${v}"`).join(', ');
+}
+
+
 export function defaultShouldSkip(node, parentRuns) {
-  return parentRuns.some(
-    (run) => run.state === NodeState.FAILED || run.state === NodeState.SKIPPED,
-  );
+  return parentRuns.some((run) => !run.followed);
 }
 
 function checkSetup(triggers, registry) {
@@ -34,25 +41,66 @@ function checkSetup(triggers, registry) {
     if (typeof executor?.execute !== 'function') {
       throw new EngineSetupError(`executor "${type}" has no execute() function`);
     }
+    const { branches, minParents } = executor;
+    if (branches !== undefined) {
+      const valid =
+        Array.isArray(branches) &&
+        branches.length > 0 &&
+        branches.every(isNonEmptyString) &&
+        new Set(branches).size === branches.length;
+      if (!valid) {
+        throw new EngineSetupError(
+          `executor "${type}": "branches" must be a non-empty array of unique non-empty strings`,
+        );
+      }
+    }
+    if (minParents !== undefined && !(Number.isInteger(minParents) && minParents >= 1)) {
+      throw new EngineSetupError(`executor "${type}": "minParents" must be an integer >= 1`);
+    }
   }
 }
 
 function checkWorkflow(graph, triggers, registry) {
   const errors = [];
   const triggerIds = [];
+  const isKnown = (type) => Object.hasOwn(triggers, type) || Object.hasOwn(registry, type);
+  const branchesOf = (type) => (Object.hasOwn(registry, type) ? registry[type].branches ?? null : null);
 
   for (const [id, node] of graph.nodes) {
     const isTrigger = Object.hasOwn(triggers, node.type);
     const isExecutor = Object.hasOwn(registry, node.type);
-    const hasParents = graph.parents.get(id).length > 0;
+    const parentCount = graph.parents.get(id).length;
 
     if (!isTrigger && !isExecutor) {
       errors.push(`node "${id}": unknown type "${node.type}"`);
     } else if (isTrigger) {
       triggerIds.push(id);
-      if (hasParents) errors.push(`node "${id}": trigger "${node.type}" must not have parents`);
-    } else if (!hasParents) {
+      if (parentCount > 0) errors.push(`node "${id}": trigger "${node.type}" must not have parents`);
+    } else if (parentCount === 0) {
       errors.push(`node "${id}": has no parents but is not a trigger`);
+    }
+
+    const minParents = isExecutor ? registry[node.type].minParents : undefined;
+    if (minParents !== undefined && parentCount > 0 && parentCount < minParents) {
+      errors.push(
+        `node "${id}": type "${node.type}" needs at least ${minParents} parents (found ${parentCount})`,
+      );
+    }
+
+    for (const { source, branch } of graph.incomingEdges.get(id)) {
+      const sourceType = graph.nodes.get(source).type;
+      if (!isKnown(sourceType)) continue;
+      const declared = branchesOf(sourceType);
+      const where = `edge "${source}" -> "${id}"`;
+      if (declared === null) {
+        if (branch !== null) {
+          errors.push(`${where}: has branch "${branch}" but "${source}" (${sourceType}) does not branch`);
+        }
+      } else if (branch === null) {
+        errors.push(`${where}: needs a "branch" label (one of ${quoteList(declared)})`);
+      } else if (!declared.includes(branch)) {
+        errors.push(`${where}: unknown branch "${branch}" (allowed: ${quoteList(declared)})`);
+      }
     }
   }
 
@@ -70,12 +118,27 @@ function toPlainError(err) {
   return { name: 'Error', message: String(err) };
 }
 
+function unwrapBranchResult(raw, branches) {
+  const allowed = quoteList(branches);
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(`branching node must return { branch, output } (allowed branches: ${allowed})`);
+  }
+  if (!Object.hasOwn(raw, 'branch')) {
+    throw new Error(`branching node returned no "branch" (allowed: ${allowed})`);
+  }
+  if (!branches.includes(raw.branch)) {
+    throw new Error(`branching node returned undeclared branch "${String(raw.branch)}" (allowed: ${allowed})`);
+  }
+  return { branch: raw.branch, value: raw.output };
+}
+
 function newNodeRun() {
   return {
     state: NodeState.PENDING,
     input: null,
     output: null,
     error: null,
+    branch: null,
     startedAt: null,
     finishedAt: null,
   };
@@ -91,8 +154,8 @@ export async function runWorkflow(graphJson, options = {}) {
   } = options;
 
   checkSetup(triggers, registry);
-  const graph = buildGraph(graphJson); 
-  const order = topologicalSort(graph); 
+  const graph = buildGraph(graphJson);
+  const order = topologicalSort(graph);
   const triggerId = checkWorkflow(graph, triggers, registry);
 
   let payload;
@@ -121,8 +184,17 @@ export async function runWorkflow(graphJson, options = {}) {
 
     function setState(id, to) {
       const run = nodeRuns.get(id);
-      run.state = transition(run.state, to); 
+      run.state = transition(run.state, to);
       logger.info(`node ${id}: ${to}`, { runId, nodeId: id });
+    }
+
+    function getParentRuns(id) {
+      return graph.incomingEdges.get(id).map(({ source, branch }) => {
+        const run = nodeRuns.get(source);
+        const followed =
+          run.state === NodeState.SUCCESS && (branch === null || branch === run.branch);
+        return { nodeId: source, ...run, followed };
+      });
     }
 
     function buildInput(id) {
@@ -136,15 +208,22 @@ export async function runWorkflow(graphJson, options = {}) {
       return combined;
     }
 
-    async function callNode(id, node, run) {
+    async function callNode(id, node, run, parents) {
       try {
         let raw;
+        let branch = null;
         if (Object.hasOwn(triggers, node.type)) {
           raw = await triggers[node.type].start(structuredClone(run.input));
         } else {
-          const nodeContext = { ...services, runId, nodeId: id };
+          const executor = registry[node.type];
+          const nodeContext = { ...services, runId, nodeId: id, parents, attempt: 1 };
           const config = structuredClone(node.config ?? {});
-          raw = await registry[node.type].execute(structuredClone(run.input), config, nodeContext);
+          raw = await executor.execute(structuredClone(run.input), config, nodeContext);
+          if (executor.branches !== undefined) {
+            const result = unwrapBranchResult(raw, executor.branches);
+            branch = result.branch;
+            raw = result.value;
+          }
         }
         let output;
         try {
@@ -152,7 +231,7 @@ export async function runWorkflow(graphJson, options = {}) {
         } catch (err) {
           throw new Error(`output must be plain JSON data (${err.message})`);
         }
-        return { ok: true, output };
+        return { ok: true, output, branch };
       } catch (err) {
         return { ok: false, error: toPlainError(err) };
       }
@@ -181,12 +260,16 @@ export async function runWorkflow(graphJson, options = {}) {
       setState(id, NodeState.RUNNING);
       run.startedAt = new Date();
       run.input = buildInput(id);
+      const parents = structuredClone(
+        getParentRuns(id).map(({ nodeId, state, followed, error }) => ({ nodeId, state, followed, error })),
+      );
 
-      callNode(id, node, run)
+      callNode(id, node, run, parents)
         .then((result) => {
           if (crashed) return;
           if (result.ok) {
             run.output = result.output;
+            run.branch = result.branch;
             setState(id, NodeState.SUCCESS);
           } else {
             run.error = result.error;
@@ -208,11 +291,8 @@ export async function runWorkflow(graphJson, options = {}) {
         const id = queue.shift();
         if (ready.has(id) || nodeRuns.get(id).state !== NodeState.PENDING) continue;
 
-        const parentRuns = graph.parents.get(id).map((parentId) => ({
-          nodeId: parentId,
-          ...nodeRuns.get(parentId),
-        }));
-        if (!parentRuns.every((run) => isFinal(run.state))) continue; 
+        const parentRuns = getParentRuns(id);
+        if (!parentRuns.every((run) => isFinal(run.state))) continue;
 
         const node = graph.nodes.get(id);
         const executor = Object.hasOwn(registry, node.type) ? registry[node.type] : null;
