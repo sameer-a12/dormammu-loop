@@ -1,6 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import { transform } from '../shared/executors/transform.js';
 import { delay } from '../shared/executors/delay.js';
+import { conditional } from '../shared/executors/conditional.js';
+import { merge } from '../shared/executors/merge.js';
+import { flaky } from '../shared/executors/flaky.js';
+import { executors } from '../shared/executors/index.js';
 import { manual } from '../shared/triggers/manual.js';
 
 function deepFreeze(value) {
@@ -115,5 +119,167 @@ describe('Delay executor', () => {
     const sleep = vi.fn(async () => {});
     await expect(delay.execute({}, config, { sleep })).rejects.toThrow(/config\.ms/);
     expect(sleep).not.toHaveBeenCalled();
+  });
+});
+
+describe('Conditional executor', () => {
+  const cond = (path, operator, value) => ({ path, operator, value });
+
+  it('declares the branches "true" and "false" and is registered', () => {
+    expect(conditional.branches).toEqual(['true', 'false']);
+    expect(executors.conditional).toBe(conditional);
+  });
+
+  it.each([
+    ['eq', 35, 35, 'true'],
+    ['eq', 35, 36, 'false'],
+    ['neq', 35, 36, 'true'],
+    ['neq', 35, 35, 'false'],
+    ['gt', 35, 36, 'true'],
+    ['gt', 35, 35, 'false'],
+    ['gte', 35, 35, 'true'],
+    ['gte', 35, 34, 'false'],
+    ['lt', 35, 34, 'true'],
+    ['lt', 35, 35, 'false'],
+    ['lte', 35, 35, 'true'],
+    ['lte', 35, 36, 'false'],
+  ])('%s %s with input %s picks "%s"', (operator, value, temperature, expected) => {
+    const out = conditional.execute({ temperature }, cond('temperature', operator, value));
+    expect(out.branch).toBe(expected);
+  });
+
+  it('returns the input unchanged as its output', () => {
+    const input = { weather: { temperature: 38 }, city: 'Pune' };
+    const out = conditional.execute(input, cond('weather.temperature', 'gt', 35));
+    expect(out).toEqual({ branch: 'true', output: input });
+  });
+
+  it('does not change its input', () => {
+    const frozen = deepFreeze({ priority: 'high' });
+    expect(() => conditional.execute(frozen, cond('priority', 'eq', 'high'))).not.toThrow();
+  });
+
+  it('eq uses strict equality: "35" is not 35', () => {
+    expect(conditional.execute({ t: '35' }, cond('t', 'eq', 35)).branch).toBe('false');
+  });
+
+  it('eq works with strings, booleans and null', () => {
+    expect(conditional.execute({ p: 'high' }, cond('p', 'eq', 'high')).branch).toBe('true');
+    expect(conditional.execute({ ok: false }, cond('ok', 'eq', false)).branch).toBe('true');
+    expect(conditional.execute({ x: null }, cond('x', 'eq', null)).branch).toBe('true');
+  });
+
+  it('fails when the path is missing', () => {
+    expect(() => conditional.execute({ city: 'Pune' }, cond('temperature', 'gt', 35))).toThrow(
+      /missing path in input: temperature/,
+    );
+  });
+
+  it.each([
+    ['a string', '36'],
+    ['null', null],
+    ['an object', { c: 36 }],
+  ])('fails when gt gets %s instead of a number', (_label, temperature) => {
+    expect(() => conditional.execute({ temperature }, cond('temperature', 'gt', 35))).toThrow(
+      /must be a number for "gt"/,
+    );
+  });
+
+  it.each([
+    ['no config', undefined],
+    ['missing path', { operator: 'eq', value: 1 }],
+    ['empty path part', cond('a..b', 'eq', 1)],
+    ['unknown operator', cond('a', 'contains', 1)],
+    ['missing operator', { path: 'a', value: 1 }],
+    ['gt with a string value', cond('a', 'gt', '35')],
+    ['gt with NaN', cond('a', 'gt', Number.NaN)],
+    ['eq with an object value', cond('a', 'eq', { x: 1 })],
+    ['eq with an array value', cond('a', 'eq', [1])],
+  ])('fails on bad config: %s', (_label, config) => {
+    expect(() => conditional.execute({ a: 1 }, config)).toThrow(/Conditional: invalid config/);
+  });
+});
+
+describe('Merge executor', () => {
+  const parent = (nodeId, state, followed) => ({ nodeId, state, followed, error: null });
+
+  it('needs at least 2 parents and is registered', () => {
+    expect(merge.minParents).toBe(2);
+    expect(merge.branches).toBeUndefined();
+    expect(executors.merge).toBe(merge);
+  });
+
+  it('shouldSkip: skipped only when no parent is followed', () => {
+    const none = [parent('a', 'failed', false), parent('b', 'skipped', false)];
+    const one = [parent('a', 'failed', false), parent('b', 'success', true)];
+    expect(merge.shouldSkip({}, none)).toBe(true);
+    expect(merge.shouldSkip({}, one)).toBe(false);
+  });
+
+  it('combines outputs of all parents when every parent succeeded', () => {
+    const input = { a: { price: 10 }, b: { price: 20 } };
+    const parents = [parent('a', 'success', true), parent('b', 'success', true)];
+    expect(merge.execute(input, {}, { parents })).toEqual({
+      outputs: { a: { price: 10 }, b: { price: 20 } },
+      failed: [],
+      skipped: [],
+    });
+  });
+
+  it('keeps successful outputs and lists failed and skipped parents', () => {
+    const input = { ok: { v: 1 }, bad: null, gone: null };
+    const parents = [
+      parent('ok', 'success', true),
+      parent('bad', 'failed', false),
+      parent('gone', 'skipped', false),
+    ];
+    expect(merge.execute(input, {}, { parents })).toEqual({
+      outputs: { ok: { v: 1 } },
+      failed: ['bad'],
+      skipped: ['gone'],
+    });
+  });
+
+  it('lists a parent that succeeded on a branch that was not picked as skipped', () => {
+    const input = { t: { v: 1 }, cond: { temperature: 30 } };
+    const parents = [parent('t', 'success', true), parent('cond', 'success', false)];
+    expect(merge.execute(input, {}, { parents })).toEqual({
+      outputs: { t: { v: 1 } },
+      failed: [],
+      skipped: ['cond'],
+    });
+  });
+});
+
+describe('Flaky executor', () => {
+  it('is registered', () => {
+    expect(executors.flaky).toBe(flaky);
+  });
+
+  it('failTimes 2: fails on attempts 1 and 2, succeeds on attempt 3', () => {
+    const input = { a: 1 };
+    expect(() => flaky.execute(input, { failTimes: 2 }, { attempt: 1 })).toThrow(
+      'Flaky: planned failure (attempt 1 of 2)',
+    );
+    expect(() => flaky.execute(input, { failTimes: 2 }, { attempt: 2 })).toThrow(/attempt 2 of 2/);
+    expect(flaky.execute(input, { failTimes: 2 }, { attempt: 3 })).toBe(input);
+  });
+
+  it('failTimes 0 never fails', () => {
+    expect(flaky.execute({ a: 1 }, { failTimes: 0 }, { attempt: 1 })).toEqual({ a: 1 });
+  });
+
+  it('failTimes 99 ("always fails") fails on attempt 1', () => {
+    expect(() => flaky.execute({}, { failTimes: 99 }, { attempt: 1 })).toThrow(/planned failure/);
+  });
+
+  it.each([
+    ['missing', {}],
+    ['no config', undefined],
+    ['negative', { failTimes: -1 }],
+    ['not whole', { failTimes: 1.5 }],
+    ['a string', { failTimes: '2' }],
+  ])('fails when failTimes is %s', (_label, config) => {
+    expect(() => flaky.execute({}, config, { attempt: 1 })).toThrow(/Flaky: invalid config/);
   });
 });
