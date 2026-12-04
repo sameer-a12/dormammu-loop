@@ -1,0 +1,35 @@
+{
+  "name": "Failure Isolation",
+  "description": "Demo workflow 5: Manual -> (Flaky that always fails, Transform) -> Merge (partial results) -> Send Email. The run is failed overall, but the independent branch still succeeds.",
+  "nodes": [
+    { "id": "start", "type": "manual" },
+    {
+      "id": "flaky",
+      "type": "flaky",
+      "description": "Always fails: failTimes 99 is more than any retry cap.",
+      "config": { "failTimes": 99 }
+    },
+    {
+      "id": "clean",
+      "type": "transform",
+      "config": { "mapping": { "orderId": "orderId" }, "set": { "checked": true } }
+    },
+    { "id": "merge", "type": "merge" },
+    {
+      "id": "notify",
+      "type": "transform",
+      "description": "Stand-in for Send Email (real node in Milestone 8).",
+      "config": {
+        "mapping": { "orderId": "outputs.clean.orderId", "failedSteps": "failed" },
+        "set": { "subject": "Partial results" }
+      }
+    }
+  ],
+  "edges": [
+    { "source": "start", "target": "flaky" },
+    { "source": "start", "target": "clean" },
+    { "source": "flaky", "target": "merge" },
+    { "source": "clean", "target": "merge" },
+    { "source": "merge", "target": "notify" }
+  ]
+}

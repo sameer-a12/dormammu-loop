@@ -1,0 +1,38 @@
+{
+  "name": "Branching with Skipped State",
+  "description": "Demo workflow 4: Manual -> HTTP Request (mock weather) -> Conditional (temperature above 35) -> true: Send Email, false: Transform. The branch not picked is skipped, not failed.",
+  "nodes": [
+    { "id": "start", "type": "manual" },
+    {
+      "id": "weather",
+      "type": "transform",
+      "description": "Stand-in for HTTP Request to the mock weather API (real node in Milestone 8). For now the temperature comes from the run input.",
+      "config": { "mapping": { "city": "city", "temperature": "temperature" } }
+    },
+    {
+      "id": "isHot",
+      "type": "conditional",
+      "config": { "path": "temperature", "operator": "gt", "value": 35 }
+    },
+    {
+      "id": "alert",
+      "type": "transform",
+      "description": "Stand-in for Send Email (real node in Milestone 8).",
+      "config": {
+        "mapping": { "city": "city", "temperature": "temperature" },
+        "set": { "subject": "Heat alert" }
+      }
+    },
+    {
+      "id": "normalLog",
+      "type": "transform",
+      "config": { "mapping": { "city": "city" }, "set": { "status": "normal" } }
+    }
+  ],
+  "edges": [
+    { "source": "start", "target": "weather" },
+    { "source": "weather", "target": "isHot" },
+    { "source": "isHot", "target": "alert", "branch": "true" },
+    { "source": "isHot", "target": "normalLog", "branch": "false" }
+  ]
+}

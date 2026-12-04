@@ -1,0 +1,37 @@
+{
+  "name": "Linear Basics",
+  "description": "Demo workflow 1: Manual -> Transform -> Delay -> Database Write -> Send Email, one after another.",
+  "nodes": [
+    { "id": "start", "type": "manual" },
+    {
+      "id": "shape",
+      "type": "transform",
+      "config": { "mapping": { "orderId": "orderId", "email": "customer.email", "amount": "amount" } }
+    },
+    { "id": "wait", "type": "delay", "config": { "ms": 2000 } },
+    {
+      "id": "saveOrder",
+      "type": "transform",
+      "description": "Stand-in for Database Write (real node in Milestone 8).",
+      "config": {
+        "mapping": { "orderId": "orderId", "email": "email", "amount": "amount" },
+        "set": { "saved": true }
+      }
+    },
+    {
+      "id": "notify",
+      "type": "transform",
+      "description": "Stand-in for Send Email (real node in Milestone 8).",
+      "config": {
+        "mapping": { "to": "email", "orderId": "orderId" },
+        "set": { "subject": "Order received" }
+      }
+    }
+  ],
+  "edges": [
+    { "source": "start", "target": "shape" },
+    { "source": "shape", "target": "wait" },
+    { "source": "wait", "target": "saveOrder" },
+    { "source": "saveOrder", "target": "notify" }
+  ]
+}

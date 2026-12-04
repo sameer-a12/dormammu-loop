@@ -1,0 +1,48 @@
+{
+  "name": "Parallel Diamond",
+  "description": "Demo workflow 2: Manual -> (HTTP Request A, HTTP Request B) in parallel -> Merge -> Transform -> Send Email.",
+  "nodes": [
+    { "id": "start", "type": "manual" },
+    {
+      "id": "fetchA",
+      "type": "transform",
+      "description": "Stand-in for HTTP Request A (real node in Milestone 8).",
+      "config": { "mapping": { "product": "product" }, "set": { "source": "supplierA", "price": 120 } }
+    },
+    {
+      "id": "fetchB",
+      "type": "transform",
+      "description": "Stand-in for HTTP Request B (real node in Milestone 8).",
+      "config": { "mapping": { "product": "product" }, "set": { "source": "supplierB", "price": 110 } }
+    },
+    { "id": "merge", "type": "merge" },
+    {
+      "id": "summary",
+      "type": "transform",
+      "config": {
+        "mapping": {
+          "product": "outputs.fetchA.product",
+          "priceA": "outputs.fetchA.price",
+          "priceB": "outputs.fetchB.price"
+        }
+      }
+    },
+    {
+      "id": "notify",
+      "type": "transform",
+      "description": "Stand-in for Send Email (real node in Milestone 8).",
+      "config": {
+        "mapping": { "product": "product", "priceA": "priceA", "priceB": "priceB" },
+        "set": { "subject": "Price check" }
+      }
+    }
+  ],
+  "edges": [
+    { "source": "start", "target": "fetchA" },
+    { "source": "start", "target": "fetchB" },
+    { "source": "fetchA", "target": "merge" },
+    { "source": "fetchB", "target": "merge" },
+    { "source": "merge", "target": "summary" },
+    { "source": "summary", "target": "notify" }
+  ]
+}
