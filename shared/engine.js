@@ -1,7 +1,8 @@
 
-import { buildGraph, GraphValidationError } from './graph.js';
-import { topologicalSort } from './topologicalSort.js';
+import { buildGraph, validateGraph, GraphValidationError } from './graph.js';
+import { topologicalSort, CycleError } from './topologicalSort.js';
 import { NodeState, transition, isFinal } from './nodeStates.js';
+import { checkJsonData, checkNodeId } from './jsonData.js';
 import { triggers as defaultTriggers } from './triggers/index.js';
 import { executors as defaultExecutors } from './executors/index.js';
 
@@ -12,11 +13,28 @@ export class EngineSetupError extends Error {
   }
 }
 
+export class NodeUpdateError extends Error {
+  constructor(nodeId, state, cause) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    super(`failed to save node "${nodeId}" (${state}): ${reason}`, { cause });
+    this.name = 'NodeUpdateError';
+    this.nodeId = nodeId;
+    this.state = state;
+  }
+}
+
+export const MAX_NODES = 200;
+
 const silentLogger = Object.freeze({ info() {}, warn() {}, error() {} });
 const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const noUpdate = async () => {};
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.length > 0;
+}
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function quoteList(values) {
@@ -40,6 +58,9 @@ function checkSetup(triggers, registry) {
   for (const [type, executor] of Object.entries(registry)) {
     if (typeof executor?.execute !== 'function') {
       throw new EngineSetupError(`executor "${type}" has no execute() function`);
+    }
+    if (executor.validateConfig !== undefined && typeof executor.validateConfig !== 'function') {
+      throw new EngineSetupError(`executor "${type}": "validateConfig" must be a function`);
     }
     const { branches, minParents } = executor;
     if (branches !== undefined) {
@@ -109,8 +130,62 @@ function checkWorkflow(graph, triggers, registry) {
     errors.push(`workflow must have exactly one trigger node (found ${triggerIds.length}: ${found})`);
   }
 
-  if (errors.length > 0) throw new GraphValidationError(errors);
-  return triggerIds[0];
+  return { errors, triggerId: triggerIds[0] ?? null };
+}
+
+function checkShape(graphJson) {
+  const errors = validateGraph(graphJson);
+  if (!isPlainObject(graphJson)) return errors;
+
+  if (Array.isArray(graphJson.nodes)) {
+    if (graphJson.nodes.length > MAX_NODES) {
+      errors.push(`nodes: too many (${graphJson.nodes.length}, max ${MAX_NODES})`);
+    }
+    graphJson.nodes.forEach((node, i) => {
+      if (!isNonEmptyString(node?.id)) return; 
+      const problem = checkNodeId(node.id);
+      if (problem) errors.push(`nodes[${i}]: id "${node.id}" ${problem}`);
+    });
+  }
+  errors.push(...checkJsonData(graphJson, { label: 'graph' }));
+  return errors;
+}
+
+function inspectWorkflow(graphJson, triggers, registry) {
+  checkSetup(triggers, registry);
+
+  const errors = checkShape(graphJson);
+  if (errors.length > 0) return { errors, cycleError: null };
+
+  const graph = buildGraph(graphJson);
+
+  let order = null;
+  let cycleError = null;
+  try {
+    order = topologicalSort(graph);
+  } catch (err) {
+    if (!(err instanceof CycleError)) throw err;
+    cycleError = err;
+    errors.push(...err.errors);
+  }
+
+  const checked = checkWorkflow(graph, triggers, registry);
+  errors.push(...checked.errors);
+
+  for (const [id, node] of graph.nodes) {
+    const executor = Object.hasOwn(registry, node.type) ? registry[node.type] : null;
+    if (!executor?.validateConfig) continue;
+    for (const problem of executor.validateConfig(node.config ?? {})) {
+      errors.push(`node "${id}": invalid config: ${problem}`);
+    }
+  }
+
+  return { errors, cycleError, graph, order, triggerId: checked.triggerId };
+}
+
+export function validateWorkflow(graphJson, options = {}) {
+  const { registry = defaultExecutors, triggers = defaultTriggers } = options;
+  return inspectWorkflow(graphJson, triggers, registry).errors;
 }
 
 function toPlainError(err) {
@@ -151,41 +226,57 @@ export async function runWorkflow(graphJson, options = {}) {
     registry = defaultExecutors,
     triggers = defaultTriggers,
     runId = globalThis.crypto.randomUUID(),
+    onNodeUpdate = noUpdate,
   } = options;
 
-  checkSetup(triggers, registry);
-  const graph = buildGraph(graphJson);
-  const order = topologicalSort(graph);
-  const triggerId = checkWorkflow(graph, triggers, registry);
+  const { errors, cycleError, graph, order, triggerId } = inspectWorkflow(graphJson, triggers, registry);
+  if (cycleError) throw cycleError;
+  if (errors.length > 0) throw new GraphValidationError(errors);
 
-  let payload;
-  try {
-    payload = structuredClone(input);
-  } catch (err) {
-    throw new TypeError(`run input must be plain JSON data (${err.message})`);
+  if (typeof onNodeUpdate !== 'function') {
+    throw new TypeError('onNodeUpdate must be a function');
   }
+
+  if (input !== undefined) {
+    const problems = checkJsonData(input, { label: 'input' });
+    if (problems.length > 0) {
+      throw new TypeError(`run input must be plain JSON data: ${problems.join('; ')}`);
+    }
+  }
+  const payload = input === undefined ? null : structuredClone(input);
 
   const services = { logger: silentLogger, sleep: realSleep, ...context };
   const { logger } = services;
   const position = new Map(order.map((id, i) => [id, i]));
 
+  
   const nodeRuns = new Map(order.map((id) => [id, newNodeRun()]));
+  const claimed = new Set();
   let unfinished = order.length;
 
   return new Promise((resolve, reject) => {
-    let crashed = false;
+    let stopped = false;
 
-    function crash(err) {
-      if (crashed) return;
-      crashed = true;
+    function stop(err) {
+      if (stopped) return;
+      stopped = true;
       logger.error(`run ${runId}: engine error, run stopped`, { error: toPlainError(err) });
       reject(err);
     }
 
-    function setState(id, to) {
-      const run = nodeRuns.get(id);
-      run.state = transition(run.state, to);
-      logger.info(`node ${id}: ${to}`, { runId, nodeId: id });
+    async function save(id, changes) {
+      if (stopped) return false;
+      const current = nodeRuns.get(id);
+      const next = { ...current, ...changes, state: transition(current.state, changes.state) };
+      try {
+        await onNodeUpdate(structuredClone({ runId, nodeId: id, ...next }));
+      } catch (err) {
+        throw new NodeUpdateError(id, next.state, err);
+      }
+      if (stopped) return false;
+      nodeRuns.set(id, next);
+      logger.info(`node ${id}: ${next.state}`, { runId, nodeId: id });
+      return true;
     }
 
     function getParentRuns(id) {
@@ -208,37 +299,37 @@ export async function runWorkflow(graphJson, options = {}) {
       return combined;
     }
 
-    async function callNode(id, node, run, parents) {
+    async function callNode(id, node, input, parents) {
       try {
         let raw;
         let branch = null;
         if (Object.hasOwn(triggers, node.type)) {
-          raw = await triggers[node.type].start(structuredClone(run.input));
+          raw = await triggers[node.type].start(structuredClone(input));
         } else {
           const executor = registry[node.type];
           const nodeContext = { ...services, runId, nodeId: id, parents, attempt: 1 };
           const config = structuredClone(node.config ?? {});
-          raw = await executor.execute(structuredClone(run.input), config, nodeContext);
+          raw = await executor.execute(structuredClone(input), config, nodeContext);
           if (executor.branches !== undefined) {
             const result = unwrapBranchResult(raw, executor.branches);
             branch = result.branch;
             raw = result.value;
           }
         }
-        let output;
-        try {
-          output = structuredClone(raw);
-        } catch (err) {
-          throw new Error(`output must be plain JSON data (${err.message})`);
+        if (raw === undefined) raw = null; 
+        const problems = checkJsonData(raw, { label: 'output' });
+        if (problems.length > 0) {
+          throw new Error(`output must be plain JSON data: ${problems.join('; ')}`);
         }
-        return { ok: true, output, branch };
+       
+        return { ok: true, output: structuredClone(raw), branch };
       } catch (err) {
         return { ok: false, error: toPlainError(err) };
       }
     }
 
     function finishIfDone() {
-      if (crashed || unfinished > 0) return;
+      if (stopped || unfinished > 0) return;
       const anyFailed = [...nodeRuns.values()].some((run) => run.state === NodeState.FAILED);
       const status = anyFailed ? 'failed' : 'success';
       logger.info(`run ${runId}: ${status}`, { runId });
@@ -248,48 +339,49 @@ export async function runWorkflow(graphJson, options = {}) {
       });
     }
 
-    function markSkipped(id) {
-      setState(id, NodeState.SKIPPED);
-      nodeRuns.get(id).finishedAt = new Date();
+    function afterFinal(id) {
       unfinished -= 1;
+      evaluate(graph.children.get(id));
+      finishIfDone();
     }
 
-    function startNode(id) {
+    async function skipNode(id) {
+      if (!(await save(id, { state: NodeState.SKIPPED, finishedAt: new Date() }))) return;
+      afterFinal(id);
+    }
+
+    async function runNode(id) {
       const node = graph.nodes.get(id);
-      const run = nodeRuns.get(id);
-      setState(id, NodeState.RUNNING);
-      run.startedAt = new Date();
-      run.input = buildInput(id);
+      let input = buildInput(id);
+      const inputProblems = checkJsonData(input, { label: 'input' });
+      if (inputProblems.length > 0) input = null;
       const parents = structuredClone(
         getParentRuns(id).map(({ nodeId, state, followed, error }) => ({ nodeId, state, followed, error })),
       );
 
-      callNode(id, node, run, parents)
-        .then((result) => {
-          if (crashed) return;
-          if (result.ok) {
-            run.output = result.output;
-            run.branch = result.branch;
-            setState(id, NodeState.SUCCESS);
-          } else {
-            run.error = result.error;
-            setState(id, NodeState.FAILED);
-          }
-          run.finishedAt = new Date();
-          unfinished -= 1;
-          evaluate(graph.children.get(id));
-          finishIfDone();
-        })
-        .catch(crash);
+      if (!(await save(id, { state: NodeState.RUNNING, startedAt: new Date(), input }))) return;
+
+      const result =
+        inputProblems.length > 0
+          ? { ok: false, error: { name: 'Error', message: `input must be plain JSON data: ${inputProblems.join('; ')}` } }
+          : await callNode(id, node, input, parents);
+      if (stopped) return;
+
+      const changes = result.ok
+        ? { state: NodeState.SUCCESS, output: result.output, branch: result.branch, finishedAt: new Date() }
+        : { state: NodeState.FAILED, error: result.error, finishedAt: new Date() };
+      if (!(await save(id, changes))) return;
+      afterFinal(id);
     }
 
     function evaluate(candidateIds) {
       const queue = [...candidateIds];
-      const ready = new Set();
+      const toSkip = [];
+      const toStart = [];
 
       while (queue.length > 0) {
         const id = queue.shift();
-        if (ready.has(id) || nodeRuns.get(id).state !== NodeState.PENDING) continue;
+        if (claimed.has(id)) continue;
 
         const parentRuns = getParentRuns(id);
         if (!parentRuns.every((run) => isFinal(run.state))) continue;
@@ -298,23 +390,20 @@ export async function runWorkflow(graphJson, options = {}) {
         const executor = Object.hasOwn(registry, node.type) ? registry[node.type] : null;
         const shouldSkip = executor?.shouldSkip ?? defaultShouldSkip;
 
-        if (shouldSkip(node, parentRuns)) {
-          markSkipped(id);
-          queue.push(...graph.children.get(id));
-        } else {
-          ready.add(id);
-        }
+        claimed.add(id);
+        if (shouldSkip(node, parentRuns)) toSkip.push(id);
+        else toStart.push(id);
       }
 
-      const toStart = [...ready].sort((a, b) => position.get(a) - position.get(b));
-      for (const id of toStart) startNode(id);
+      const byPosition = (a, b) => position.get(a) - position.get(b);
+      for (const id of toSkip.sort(byPosition)) skipNode(id).catch(stop);
+      for (const id of toStart.sort(byPosition)) runNode(id).catch(stop);
     }
 
     try {
       evaluate([triggerId]);
-      finishIfDone();
     } catch (err) {
-      crash(err);
+      stop(err);
     }
   });
 }

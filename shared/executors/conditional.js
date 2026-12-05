@@ -43,6 +43,7 @@ function checkConfig(config) {
 
 export const conditional = Object.freeze({
   branches: Object.freeze(['true', 'false']),
+  validateConfig: checkConfig,
 
   execute(input, config) {
     const configErrors = checkConfig(config);

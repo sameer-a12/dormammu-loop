@@ -34,6 +34,8 @@ function checkConfig(config) {
 }
 
 export const transform = Object.freeze({
+  validateConfig: checkConfig,
+
   execute(input, config) {
     const configErrors = checkConfig(config);
     if (configErrors.length > 0) {
