@@ -1,0 +1,50 @@
+import { loadConfig, ConfigError } from './config.js';
+import { DbConnectError, hideCredentials } from './db.js';
+import { startServer } from './server.js';
+
+const FORCE_EXIT_MS = 15_000;
+
+function messageOf(err) {
+  return hideCredentials(err?.message ?? String(err));
+}
+
+function describeStartupError(err) {
+  if (err instanceof ConfigError) return err.message;
+  if (err instanceof DbConnectError) {
+    return `${messageOf(err)}\nCheck MONGODB_URI in .env and your IP in Atlas Network Access.`;
+  }
+  return `${err?.name ?? 'Error'}: ${messageOf(err)}`;
+}
+
+async function main() {
+  const config = loadConfig();
+  const { port, stop } = await startServer(config);
+  console.log('Connected to MongoDB');
+  console.log(`Server listening on http://localhost:${port}`);
+
+  async function shutdown() {
+    console.log('Shutting down...');
+    const timer = setTimeout(() => {
+      console.error('Forced exit: shutdown took too long');
+      process.exit(1);
+    }, FORCE_EXIT_MS);
+    timer.unref();
+
+    try {
+      await stop();
+      console.log('Stopped');
+      process.exit(0);
+    } catch (err) {
+      console.error(`Error while stopping: ${messageOf(err)}`);
+      process.exit(1);
+    }
+  }
+
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+}
+
+main().catch((err) => {
+  console.error(describeStartupError(err));
+  process.exit(1);
+});
