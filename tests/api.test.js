@@ -1,0 +1,248 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import request from 'supertest';
+import mongoose from 'mongoose';
+import { createApp } from '../server/app.js';
+import { Workflow } from '../server/models/workflow.js';
+import { Run } from '../server/models/run.js';
+import { NodeRun } from '../server/models/nodeRun.js';
+import { buildGraph } from '../shared/graph.js';
+import { topologicalSort } from '../shared/topologicalSort.js';
+import { useMemoryMongo } from './helpers/memoryMongo.js';
+
+useMemoryMongo();
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+const app = createApp();
+const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
+const unknownId = () => String(new mongoose.Types.ObjectId());
+
+async function saveBranching() {
+  const res = await request(app).post('/api/workflows').send(fixture('workflow-4-branching.json'));
+  expect(res.status).toBe(201);
+  return res.body.id;
+}
+
+async function waitForRun(runId) {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const res = await request(app).get(`/api/runs/${runId}`);
+    expect(res.status).toBe(200);
+    if (res.body.run.status !== 'running') return res.body;
+    if (Date.now() > deadline) throw new Error(`run ${runId} did not finish within 5 s`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+function expectApiShape(item) {
+  expect(typeof item.id).toBe('string');
+  expect(item).not.toHaveProperty('_id');
+  expect(item).not.toHaveProperty('__v');
+}
+
+describe('workflows API', () => {
+  it('POST saves a workflow: 201 with id, no _id or __v', async () => {
+    const res = await request(app).post('/api/workflows').send(fixture('workflow-4-branching.json'));
+    expect(res.status).toBe(201);
+    expectApiShape(res.body);
+    expect(res.body.name).toBe('Branching with Skipped State');
+    expect(res.body.nodes).toHaveLength(5);
+  });
+
+  it('POST workflow 7 (cycle): 400 with the cycle in details', async () => {
+    const res = await request(app).post('/api/workflows').send(fixture('workflow-7-cycle-rejection.json'));
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('BAD_REQUEST');
+    expect(res.body.error.message).toBe('invalid workflow');
+    expect(res.body.error.details).toContainEqual(expect.stringMatching(/contains a cycle/));
+    expect(await Workflow.countDocuments()).toBe(0);
+  });
+
+  it('POST malformed JSON: 400 INVALID_JSON', async () => {
+    const res = await request(app)
+      .post('/api/workflows')
+      .set('Content-Type', 'application/json')
+      .send('{"name": "x",');
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ error: { code: 'INVALID_JSON', message: 'request body is not valid JSON' } });
+  });
+
+  it('POST a body over 2 MB: 413 PAYLOAD_TOO_LARGE', async () => {
+    const res = await request(app)
+      .post('/api/workflows')
+      .send({ name: 'big', description: 'x'.repeat(2 * 1024 * 1024 + 10) });
+    expect(res.status).toBe(413);
+    expect(res.body.error.code).toBe('PAYLOAD_TOO_LARGE');
+  });
+
+  it('POST a body that is not JSON: 400', async () => {
+    const res = await request(app).post('/api/workflows').set('Content-Type', 'text/plain').send('hello');
+    expect(res.status).toBe(400);
+    expect(res.body.error.message).toBe('request body must be a JSON object');
+  });
+
+  it('GET list: every item has id, nodeCount, and no graph', async () => {
+    await saveBranching();
+    await request(app).post('/api/workflows').send(fixture('workflow-2-parallel-diamond.json'));
+
+    const res = await request(app).get('/api/workflows');
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveLength(2);
+    for (const item of res.body) {
+      expectApiShape(item);
+      expect(typeof item.nodeCount).toBe('number');
+      expect(item).not.toHaveProperty('nodes');
+    }
+  });
+
+  it('GET one and PUT an update: 200', async () => {
+    const id = await saveBranching();
+
+    const one = await request(app).get(`/api/workflows/${id}`);
+    expect(one.status).toBe(200);
+    expect(one.body.id).toBe(id);
+    expect(one.body.edges).toEqual(fixture('workflow-4-branching.json').edges);
+
+    const updated = await request(app)
+      .put(`/api/workflows/${id}`)
+      .send({ ...fixture('workflow-4-branching.json'), name: 'Renamed' });
+    expect(updated.status).toBe(200);
+    expectApiShape(updated.body);
+    expect(updated.body.name).toBe('Renamed');
+  });
+
+  it('PUT that adds a cycle: 400, stored workflow unchanged', async () => {
+    const id = await saveBranching();
+    const cyclic = fixture('workflow-4-branching.json');
+    cyclic.edges.push({ source: 'alert', target: 'start' });
+
+    const res = await request(app).put(`/api/workflows/${id}`).send(cyclic);
+    expect(res.status).toBe(400);
+    expect((await Workflow.findById(id).lean()).edges).toHaveLength(4);
+  });
+
+  it.each(['abc', 'aaaaaaaaaaaa'])('bad id "%s": 404 NOT_FOUND', async (id) => {
+    const res = await request(app).get(`/api/workflows/${id}`);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: { code: 'NOT_FOUND', message: 'workflow not found' } });
+  });
+
+  it('unknown id: 404 on GET, PUT, run start and run history', async () => {
+    const id = unknownId();
+    expect((await request(app).get(`/api/workflows/${id}`)).status).toBe(404);
+    expect((await request(app).put(`/api/workflows/${id}`).send(fixture('workflow-4-branching.json'))).status).toBe(404);
+    expect((await request(app).post(`/api/workflows/${id}/runs`).send({})).status).toBe(404);
+    expect((await request(app).get(`/api/workflows/${id}/runs`)).status).toBe(404);
+  });
+});
+
+describe('runs API', () => {
+  it('POST a run: 202 with runId and Location, then it finishes with every node final', async () => {
+    const id = await saveBranching();
+
+    const start = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { city: 'Pune', temperature: 40 } });
+    expect(start.status).toBe(202);
+    expect(start.body).toEqual({ runId: expect.any(String), status: 'running' });
+    expect(start.headers.location).toBe(`/api/runs/${start.body.runId}`);
+
+    const { run, nodeRuns } = await waitForRun(start.body.runId);
+    expectApiShape(run);
+    expect(run).toMatchObject({ id: start.body.runId, status: 'success', error: null, input: { city: 'Pune', temperature: 40 } });
+
+    const expectedOrder = topologicalSort(buildGraph(fixture('workflow-4-branching.json')));
+    expect(nodeRuns.map((n) => n.nodeId)).toEqual(expectedOrder);
+    for (const nodeRun of nodeRuns) {
+      expectApiShape(nodeRun);
+      expect(['success', 'skipped']).toContain(nodeRun.state);
+      expect(new Date(run.finishedAt).getTime()).toBeGreaterThanOrEqual(new Date(nodeRun.finishedAt).getTime());
+    }
+    expect(nodeRuns.find((n) => n.nodeId === 'normalLog').state).toBe('skipped');
+  });
+
+  it('POST a run with no body: 202, input stored as null', async () => {
+    const id = await saveBranching();
+    const start = await request(app).post(`/api/workflows/${id}/runs`);
+    expect(start.status).toBe(202);
+    const { run } = await waitForRun(start.body.runId);
+    expect(run.input).toBeNull();
+  });
+
+  it('POST a run with a "$" key in the input: 400 with the problem in details', async () => {
+    const id = await saveBranching();
+    const res = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { $set: 1 } });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toEqual({
+      code: 'BAD_REQUEST',
+      message: 'invalid run input',
+      details: ['input: key "$set" must not start with "$"'],
+    });
+    expect(await Run.countDocuments()).toBe(0);
+  });
+
+  it('POST a run with an array body: 400', async () => {
+    const id = await saveBranching();
+    const res = await request(app).post(`/api/workflows/${id}/runs`).send([1, 2]);
+    expect(res.status).toBe(400);
+    expect(res.body.error.message).toBe('request body must be a JSON object');
+  });
+
+  it('GET run history: each run has id and only the small fields', async () => {
+    const id = await saveBranching();
+    const first = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 40 } });
+    const second = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 20 } });
+    await waitForRun(first.body.runId);
+    await waitForRun(second.body.runId);
+
+    const res = await request(app).get(`/api/workflows/${id}/runs`);
+    expect(res.status).toBe(200);
+    expect(res.body.map((r) => r.id).sort()).toEqual([first.body.runId, second.body.runId].sort());
+    for (const item of res.body) {
+      expectApiShape(item);
+      expect(Object.keys(item).sort()).toEqual(['createdAt', 'error', 'finishedAt', 'id', 'startedAt', 'status']);
+    }
+  });
+
+  it.each(['abc', 'unknown'])('GET a %s run id: 404', async (kind) => {
+    const id = kind === 'abc' ? 'abc' : unknownId();
+    const res = await request(app).get(`/api/runs/${id}`);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: { code: 'NOT_FOUND', message: 'run not found' } });
+  });
+});
+
+describe('errors', () => {
+  it('unknown route: 404 ROUTE_NOT_FOUND', async () => {
+    const res = await request(app).get('/api/nope');
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: { code: 'ROUTE_NOT_FOUND', message: 'route not found' } });
+  });
+
+  it('unexpected error: 500 with a generic message, logged as name and message with credentials hidden', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(Workflow, 'aggregate').mockRejectedValue(new Error('connect to mongodb://u:secret@x failed: boom'));
+
+    const res = await request(app).get('/api/workflows');
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: { code: 'INTERNAL_ERROR', message: 'internal server error' } });
+    expect(JSON.stringify(res.body)).not.toMatch(/boom|secret|at /);
+
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0]).toEqual(['Error: connect to mongodb://***@x failed: boom']);
+  });
+
+  it('a run whose final write fails: the log gets one string with the message only', async () => {
+    const id = await saveBranching();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(NodeRun, 'updateOne').mockRejectedValue(new Error('disk full'));
+    vi.spyOn(Run, 'updateOne').mockRejectedValue(new Error('write to mongodb://u:secret@x failed'));
+
+    const start = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 40 } });
+    expect(start.status).toBe(202);
+
+    await vi.waitFor(() => expect(log).toHaveBeenCalled(), { timeout: 5000 });
+    expect(log.mock.calls).toEqual([[`run ${start.body.runId}: write to mongodb://***@x failed`]]);
+  });
+});
