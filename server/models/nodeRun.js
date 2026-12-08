@@ -13,6 +13,7 @@ const nodeRunSchema = new Schema(
     output: { type: Schema.Types.Mixed, default: null },
     error: { type: errorSchema, default: null },
     branch: { type: String, default: null },
+    queuedAt: { type: Date, default: null },
     startedAt: { type: Date, default: null },
     finishedAt: { type: Date, default: null },
   },

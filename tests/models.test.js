@@ -151,6 +151,14 @@ describe('NodeRun model', () => {
     expect(await NodeRun.countDocuments()).toBe(0);
   });
 
+  it('a new NodeRun has queuedAt null, through create() and insertMany()', async () => {
+    const runId = newId();
+    const created = await NodeRun.create({ runId, nodeId: 'a', state: 'pending' });
+    await NodeRun.insertMany([{ runId, nodeId: 'b', state: 'pending' }]);
+    expect(created.queuedAt).toBeNull();
+    expect((await NodeRun.findOne({ runId, nodeId: 'b' }).lean()).queuedAt).toBeNull();
+  });
+
   it('allows exactly the engine\'s five node states', () => {
     expect(NodeRun.schema.path('state').enumValues).toEqual(['pending', 'running', 'success', 'failed', 'skipped']);
   });
