@@ -1,10 +1,13 @@
 
 import { buildGraph, validateGraph, GraphValidationError } from './graph.js';
 import { topologicalSort, CycleError } from './topologicalSort.js';
-import { NodeState, transition, isFinal } from './nodeStates.js';
+import { NodeState, transition } from './nodeStates.js';
 import { checkJsonData, checkNodeId } from './jsonData.js';
 import { triggers as defaultTriggers } from './triggers/index.js';
 import { executors as defaultExecutors } from './executors/index.js';
+import { toPlainError, decideNode, prepareNode, executeNode, finalRunStatus } from './steps.js';
+
+export { defaultShouldSkip } from './steps.js';
 
 export class EngineSetupError extends Error {
   constructor(message) {
@@ -39,11 +42,6 @@ function isPlainObject(value) {
 
 function quoteList(values) {
   return values.map((v) => `"${v}"`).join(', ');
-}
-
-
-export function defaultShouldSkip(node, parentRuns) {
-  return parentRuns.some((run) => !run.followed);
 }
 
 function checkSetup(triggers, registry) {
@@ -188,23 +186,12 @@ export function validateWorkflow(graphJson, options = {}) {
   return inspectWorkflow(graphJson, triggers, registry).errors;
 }
 
-function toPlainError(err) {
-  if (err instanceof Error) return { name: err.name, message: err.message };
-  return { name: 'Error', message: String(err) };
-}
-
-function unwrapBranchResult(raw, branches) {
-  const allowed = quoteList(branches);
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    throw new Error(`branching node must return { branch, output } (allowed branches: ${allowed})`);
-  }
-  if (!Object.hasOwn(raw, 'branch')) {
-    throw new Error(`branching node returned no "branch" (allowed: ${allowed})`);
-  }
-  if (!branches.includes(raw.branch)) {
-    throw new Error(`branching node returned undeclared branch "${String(raw.branch)}" (allowed: ${allowed})`);
-  }
-  return { branch: raw.branch, value: raw.output };
+export function prepareWorkflow(graphJson, options = {}) {
+  const { registry = defaultExecutors, triggers = defaultTriggers } = options;
+  const { errors, cycleError, graph, order, triggerId } = inspectWorkflow(graphJson, triggers, registry);
+  if (cycleError) throw cycleError;
+  if (errors.length > 0) throw new GraphValidationError(errors);
+  return { graph, order, triggerId };
 }
 
 function newNodeRun() {
@@ -229,9 +216,7 @@ export async function runWorkflow(graphJson, options = {}) {
     onNodeUpdate = noUpdate,
   } = options;
 
-  const { errors, cycleError, graph, order, triggerId } = inspectWorkflow(graphJson, triggers, registry);
-  if (cycleError) throw cycleError;
-  if (errors.length > 0) throw new GraphValidationError(errors);
+  const { graph, order, triggerId } = prepareWorkflow(graphJson, { registry, triggers });
 
   if (typeof onNodeUpdate !== 'function') {
     throw new TypeError('onNodeUpdate must be a function');
@@ -279,59 +264,9 @@ export async function runWorkflow(graphJson, options = {}) {
       return true;
     }
 
-    function getParentRuns(id) {
-      return graph.incomingEdges.get(id).map(({ source, branch }) => {
-        const run = nodeRuns.get(source);
-        const followed =
-          run.state === NodeState.SUCCESS && (branch === null || branch === run.branch);
-        return { nodeId: source, ...run, followed };
-      });
-    }
-
-    function buildInput(id) {
-      if (id === triggerId) return structuredClone(payload);
-      const parentIds = graph.parents.get(id);
-      if (parentIds.length === 1) return structuredClone(nodeRuns.get(parentIds[0]).output);
-      const combined = {};
-      for (const parentId of parentIds) {
-        combined[parentId] = structuredClone(nodeRuns.get(parentId).output);
-      }
-      return combined;
-    }
-
-    async function callNode(id, node, input, parents) {
-      try {
-        let raw;
-        let branch = null;
-        if (Object.hasOwn(triggers, node.type)) {
-          raw = await triggers[node.type].start(structuredClone(input));
-        } else {
-          const executor = registry[node.type];
-          const nodeContext = { ...services, runId, nodeId: id, parents, attempt: 1 };
-          const config = structuredClone(node.config ?? {});
-          raw = await executor.execute(structuredClone(input), config, nodeContext);
-          if (executor.branches !== undefined) {
-            const result = unwrapBranchResult(raw, executor.branches);
-            branch = result.branch;
-            raw = result.value;
-          }
-        }
-        if (raw === undefined) raw = null; 
-        const problems = checkJsonData(raw, { label: 'output' });
-        if (problems.length > 0) {
-          throw new Error(`output must be plain JSON data: ${problems.join('; ')}`);
-        }
-       
-        return { ok: true, output: structuredClone(raw), branch };
-      } catch (err) {
-        return { ok: false, error: toPlainError(err) };
-      }
-    }
-
     function finishIfDone() {
       if (stopped || unfinished > 0) return;
-      const anyFailed = [...nodeRuns.values()].some((run) => run.state === NodeState.FAILED);
-      const status = anyFailed ? 'failed' : 'success';
+      const status = finalRunStatus([...nodeRuns.values()].map((run) => run.state));
       logger.info(`run ${runId}: ${status}`, { runId });
       resolve({
         status,
@@ -352,19 +287,13 @@ export async function runWorkflow(graphJson, options = {}) {
 
     async function runNode(id) {
       const node = graph.nodes.get(id);
-      let input = buildInput(id);
-      const inputProblems = checkJsonData(input, { label: 'input' });
-      if (inputProblems.length > 0) input = null;
-      const parents = structuredClone(
-        getParentRuns(id).map(({ nodeId, state, followed, error }) => ({ nodeId, state, followed, error })),
-      );
+      const { input, inputError, parents } = prepareNode(graph, id, { triggerId, payload, nodeRuns });
 
       if (!(await save(id, { state: NodeState.RUNNING, startedAt: new Date(), input }))) return;
 
-      const result =
-        inputProblems.length > 0
-          ? { ok: false, error: { name: 'Error', message: `input must be plain JSON data: ${inputProblems.join('; ')}` } }
-          : await callNode(id, node, input, parents);
+      const result = inputError
+        ? { ok: false, error: inputError }
+        : await executeNode(node, { nodeId: id, input, parents, triggers, registry, services, runId, attempt: 1 });
       if (stopped) return;
 
       const changes = result.ok
@@ -383,15 +312,11 @@ export async function runWorkflow(graphJson, options = {}) {
         const id = queue.shift();
         if (claimed.has(id)) continue;
 
-        const parentRuns = getParentRuns(id);
-        if (!parentRuns.every((run) => isFinal(run.state))) continue;
-
-        const node = graph.nodes.get(id);
-        const executor = Object.hasOwn(registry, node.type) ? registry[node.type] : null;
-        const shouldSkip = executor?.shouldSkip ?? defaultShouldSkip;
+        const decision = decideNode(graph, registry, id, nodeRuns);
+        if (decision === 'wait') continue;
 
         claimed.add(id);
-        if (shouldSkip(node, parentRuns)) toSkip.push(id);
+        if (decision === 'skip') toSkip.push(id);
         else toStart.push(id);
       }
 
