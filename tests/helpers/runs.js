@@ -1,7 +1,7 @@
 import { beforeAll, afterAll } from 'vitest';
 import { Run } from '../../server/models/run.js';
 import { NodeRun } from '../../server/models/nodeRun.js';
-import { createQueue } from '../../server/queue.js';
+import { createQueue, deadLetterQueueName } from '../../server/queue.js';
 import { createNodeWorker } from '../../worker/nodeWorker.js';
 import { REDIS_TEST, uniqueQueueName, removeQueue } from './redis.js';
 
@@ -23,14 +23,17 @@ export async function waitForRun(runId, { timeoutMs = 4000 } = {}) {
 }
 
 export function useTestWorker(redis, { services = {} } = {}) {
-  const ctx = { queue: null, worker: null, errors: [], failures: [] };
+  const ctx = { queue: null, deadLetters: null, worker: null, errors: [], failures: [] };
 
   beforeAll(async () => {
     if (!redis.client) return;
     const name = uniqueQueueName('test-worker');
-    ctx.queue = createQueue({ ...REDIS_TEST, name, onError: (err) => ctx.errors.push(err) });
+    const onError = (err) => ctx.errors.push(err);
+    ctx.queue = createQueue({ ...REDIS_TEST, name, onError });
+    ctx.deadLetters = createQueue({ ...REDIS_TEST, name: deadLetterQueueName(name), onError });
     ctx.worker = createNodeWorker({
       queue: ctx.queue,
+      deadLetters: ctx.deadLetters,
       ...REDIS_TEST,
       concurrency: 5,
       services,
@@ -43,6 +46,7 @@ export function useTestWorker(redis, { services = {} } = {}) {
   afterAll(async () => {
     if (ctx.worker) await ctx.worker.close();
     if (ctx.queue) await removeQueue(ctx.queue);
+    if (ctx.deadLetters) await removeQueue(ctx.deadLetters);
   });
 
   return ctx;

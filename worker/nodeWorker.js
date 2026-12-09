@@ -1,9 +1,11 @@
-import { Worker } from 'bullmq';
+import { Worker, UnrecoverableError } from 'bullmq';
 import { Run } from '../server/models/run.js';
 import { NodeRun } from '../server/models/nodeRun.js';
 import { connectDb, disconnectDb, hideCredentials } from '../server/db.js';
 import {
   QUEUE_NAME,
+  deadLetterQueueName,
+  addDeadLetter,
   addNodeJob,
   claimAndEnqueue,
   claimSkip,
@@ -24,10 +26,11 @@ const SHORT_RUN_ID_LENGTH = 4;
 
 const CONDITIONAL = Object.freeze({ upsert: false, runValidators: true });
 const STATE_FIELDS = Object.freeze({ _id: 0, nodeId: 1, state: 1, branch: 1, queuedAt: 1, error: 1 });
+const DEAD_LETTER_FIELDS = Object.freeze({ _id: 0, state: 1, error: 1, attempts: 1, finishedAt: 1 });
 
 async function loadRun(runId) {
   const run = await Run.findById(runId).select('snapshot input').lean();
-  if (!run) throw new Error(`run ${runId} not found`);
+  if (!run) throw new UnrecoverableError(`run ${runId} not found`);
   return run;
 }
 
@@ -35,9 +38,15 @@ async function readStates(runId, graph) {
   const docs = await NodeRun.find({ runId }).select(STATE_FIELDS).lean();
   const nodeRuns = new Map(docs.map(({ nodeId, ...fields }) => [nodeId, fields]));
   for (const id of graph.nodes.keys()) {
-    if (!nodeRuns.has(id)) throw new Error(`run ${runId}: NodeRun for node "${id}" is missing`);
+    if (!nodeRuns.has(id)) throw new UnrecoverableError(`run ${runId}: NodeRun for node "${id}" is missing`);
   }
   return nodeRuns;
+}
+
+function attemptError({ name, message }) {
+  const err = new Error(message);
+  err.name = name;
+  return err;
 }
 
 async function loadParentOutputs(runId, parentIds, nodeRuns) {
@@ -50,16 +59,20 @@ async function loadParentOutputs(runId, parentIds, nodeRuns) {
 
 export function createJobHandler({
   queue,
+  deadLetters,
   registry = defaultExecutors,
   triggers = defaultTriggers,
   services = {},
 }) {
+  if (!deadLetters) throw new TypeError('createJobHandler needs a deadLetters queue');
   const fullServices = { logger: silentLogger, sleep: realSleep, ...services };
   const { logger } = fullServices;
 
   async function runOwnNode(job, run, graph, triggerId, nodeRuns) {
     const { runId, nodeId } = job.data;
     const node = graph.nodes.get(nodeId);
+    const attempt = job.attemptsMade + 1;
+    const isLastAttempt = attempt >= (job.opts?.attempts ?? 1);
 
     await loadParentOutputs(runId, graph.parents.get(nodeId), nodeRuns);
     const { input, inputError, parents } = prepareNode(graph, nodeId, {
@@ -73,11 +86,11 @@ export function createJobHandler({
       { $set: { state: NodeState.RUNNING, startedAt: new Date(), input } },
       CONDITIONAL,
     );
-    if (marked.matchedCount === 0) return;
+    if (marked.matchedCount === 0) return null;
     logger.info(`node ${nodeId}: running`, { runId, nodeId });
 
     const result = inputError
-      ? { ok: false, error: inputError }
+      ? { ok: false, error: inputError, retryable: false }
       : await executeNode(node, {
           nodeId,
           input,
@@ -86,18 +99,60 @@ export function createJobHandler({
           registry,
           services: fullServices,
           runId,
-          attempt: job.attemptsMade + 1,
+          attempt,
         });
 
+    if (!result.ok && result.retryable && !isLastAttempt) {
+      const kept = await NodeRun.updateOne(
+        { runId, nodeId, state: NodeState.RUNNING },
+        { $set: { attempts: attempt, lastError: result.error } },
+        CONDITIONAL,
+      );
+      if (kept.matchedCount === 1) throw attemptError(result.error);
+      return null;
+    }
+
     const changes = result.ok
-      ? { state: NodeState.SUCCESS, output: result.output, branch: result.branch, finishedAt: new Date() }
-      : { state: NodeState.FAILED, error: result.error, finishedAt: new Date() };
+      ? {
+          state: NodeState.SUCCESS,
+          output: result.output,
+          branch: result.branch,
+          attempts: attempt,
+          finishedAt: new Date(),
+        }
+      : {
+          state: NodeState.FAILED,
+          error: result.error,
+          lastError: result.error,
+          attempts: attempt,
+          finishedAt: new Date(),
+        };
     const saved = await NodeRun.updateOne(
       { runId, nodeId, state: NodeState.RUNNING },
       { $set: changes },
       CONDITIONAL,
     );
-    if (saved.matchedCount === 1) logger.info(`node ${nodeId}: ${changes.state}`, { runId, nodeId });
+    if (saved.matchedCount === 0) return null;
+    logger.info(`node ${nodeId}: ${changes.state}`, { runId, nodeId });
+    return changes;
+  }
+
+  async function fileDeadLetter(runId, node, startState, saved) {
+    let final = saved;
+    if (!final) {
+      if (startState === NodeState.SUCCESS || startState === NodeState.SKIPPED) return;
+      final = await NodeRun.findOne({ runId, nodeId: node.id }).select(DEAD_LETTER_FIELDS).lean();
+    }
+    if (final?.state !== NodeState.FAILED) return;
+    await addDeadLetter(deadLetters, {
+      runId,
+      nodeId: node.id,
+      nodeType: node.type,
+      error: final.error,
+      attempts: final.attempts,
+      failedAt: final.finishedAt,
+    });
+    if (saved) logger.warn(`node ${node.id}: added to the dead-letter queue`, { runId, nodeId: node.id });
   }
 
   async function decideChildren(runId, graph, nodeId) {
@@ -121,12 +176,12 @@ export function createJobHandler({
         }
         if (child.state !== NodeState.PENDING) continue;
         if (child.queuedAt) {
-          await addNodeJob(queue, runId, childId);
+          await addNodeJob(queue, runId, graph.nodes.get(childId));
           continue;
         }
         const decision = decideNode(graph, registry, childId, nodeRuns);
         if (decision === 'start') {
-          await claimAndEnqueue(queue, runId, childId);
+          await claimAndEnqueue(queue, runId, graph.nodes.get(childId));
         } else if (decision === 'skip' && (await claimSkip(runId, childId))) {
           logger.info(`node ${childId}: skipped`, { runId, nodeId: childId });
           expand(childId);
@@ -153,14 +208,14 @@ export function createJobHandler({
     const run = await loadRun(runId);
     const { graph, triggerId } = prepareWorkflow(run.snapshot, { registry, triggers });
     if (!graph.nodes.has(nodeId)) {
-      throw new Error(`run ${runId}: node "${nodeId}" is not in the run's snapshot`);
+      throw new UnrecoverableError(`run ${runId}: node "${nodeId}" is not in the run's snapshot`);
     }
 
     const nodeRuns = await readStates(runId, graph);
-    if (!isFinal(nodeRuns.get(nodeId).state)) {
-      await runOwnNode(job, run, graph, triggerId, nodeRuns);
-    }
+    const startState = nodeRuns.get(nodeId).state;
+    const saved = isFinal(startState) ? null : await runOwnNode(job, run, graph, triggerId, nodeRuns);
 
+    await fileDeadLetter(runId, graph.nodes.get(nodeId), startState, saved);
     await decideChildren(runId, graph, nodeId);
     await finishRunIfDone(runId);
   };
@@ -175,7 +230,14 @@ function logWorkerError(err) {
 }
 
 function logFailedJob(job, err) {
-  console.error(`job ${job?.id ?? '(unknown)'} failed: ${describeError(err)}`);
+  const id = job?.id ?? '(unknown)';
+  const attempts = job?.opts?.attempts ?? 1;
+  const retrying = job != null && job.attemptsMade < attempts && err?.name !== 'UnrecoverableError';
+  if (retrying) {
+    console.error(`job ${id}: attempt ${job.attemptsMade} of ${attempts} failed, retrying: ${describeError(err)}`);
+  } else {
+    console.error(`job ${id} failed, final: ${describeError(err)}`);
+  }
 }
 
 export function createConsoleLogger(out = console) {
@@ -193,6 +255,7 @@ export function createConsoleLogger(out = console) {
 
 export function createNodeWorker({
   queue,
+  deadLetters,
   host,
   port,
   concurrency,
@@ -202,7 +265,7 @@ export function createNodeWorker({
   onError = logWorkerError,
   onFailed = logFailedJob,
 }) {
-  const handler = createJobHandler({ queue, registry, triggers, services });
+  const handler = createJobHandler({ queue, deadLetters, registry, triggers, services });
   const worker = new Worker(queue.name, handler, { connection: { host, port }, concurrency });
   worker.on('error', onError);
   worker.on('failed', onFailed);
@@ -230,8 +293,10 @@ export async function startWorker({
     throw err;
   }
 
+  const deadLetters = createQueue({ host: redisHost, port: redisPort, name: deadLetterQueueName(queueName) });
   const worker = createNodeWorker({
     queue,
+    deadLetters,
     host: redisHost,
     port: redisPort,
     concurrency: workerConcurrency,
@@ -243,9 +308,10 @@ export async function startWorker({
     stopping ??= worker
       .close()
       .then(() => queue.close())
+      .then(() => deadLetters.close())
       .then(() => disconnectDb());
     return stopping;
   }
 
-  return { worker, queue, stop };
+  return { worker, queue, deadLetters, stop };
 }
