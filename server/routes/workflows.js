@@ -7,47 +7,46 @@ import {
 } from '../services/workflowService.js';
 import { startRun, listRuns } from '../services/runService.js';
 import { BadRequestError } from '../errors.js';
-import { hideCredentials } from '../db.js';
 import { toApi } from '../toApi.js';
 
-export const workflowsRouter = Router();
+export function createWorkflowsRouter({ queue }) {
+  const router = Router();
 
-workflowsRouter.post('/', async (req, res) => {
-  const workflow = await createWorkflow(req.body);
-  res.status(201).json(toApi(workflow));
-});
-
-workflowsRouter.get('/', async (req, res) => {
-  const workflows = await listWorkflows();
-  res.json(workflows.map(toApi));
-});
-
-workflowsRouter.get('/:id', async (req, res) => {
-  const workflow = await getWorkflow(req.params.id);
-  res.json(toApi(workflow));
-});
-
-workflowsRouter.put('/:id', async (req, res) => {
-  const workflow = await updateWorkflow(req.params.id, req.body);
-  res.json(toApi(workflow));
-});
-
-workflowsRouter.post('/:id/runs', async (req, res) => {
-  const body = req.body;
-  if (body !== undefined && (typeof body !== 'object' || body === null || Array.isArray(body))) {
-    throw new BadRequestError('request body must be a JSON object');
-  }
-
-  const { run, done } = await startRun(req.params.id, body?.input);
-  const runId = String(run._id);
-  done.catch((err) => {
-    console.error(`run ${runId}: ${hideCredentials(err?.message ?? String(err))}`);
+  router.post('/', async (req, res) => {
+    const workflow = await createWorkflow(req.body);
+    res.status(201).json(toApi(workflow));
   });
 
-  res.status(202).location(`/api/runs/${runId}`).json({ runId, status: run.status });
-});
+  router.get('/', async (req, res) => {
+    const workflows = await listWorkflows();
+    res.json(workflows.map(toApi));
+  });
 
-workflowsRouter.get('/:id/runs', async (req, res) => {
-  const runs = await listRuns(req.params.id);
-  res.json(runs.map(toApi));
-});
+  router.get('/:id', async (req, res) => {
+    const workflow = await getWorkflow(req.params.id);
+    res.json(toApi(workflow));
+  });
+
+  router.put('/:id', async (req, res) => {
+    const workflow = await updateWorkflow(req.params.id, req.body);
+    res.json(toApi(workflow));
+  });
+
+  router.post('/:id/runs', async (req, res) => {
+    const body = req.body;
+    if (body !== undefined && (typeof body !== 'object' || body === null || Array.isArray(body))) {
+      throw new BadRequestError('request body must be a JSON object');
+    }
+
+    const { run } = await startRun(req.params.id, body?.input, { queue });
+    const runId = String(run._id);
+    res.status(202).location(`/api/runs/${runId}`).json({ runId, status: run.status });
+  });
+
+  router.get('/:id/runs', async (req, res) => {
+    const runs = await listRuns(req.params.id);
+    res.json(runs.map(toApi));
+  });
+
+  return router;
+}

@@ -1,6 +1,7 @@
 import { loadConfig, ConfigError } from './config.js';
 import { DbConnectError, hideCredentials } from './db.js';
 import { startServer } from './server.js';
+import { RedisConnectError } from './queue.js';
 
 const FORCE_EXIT_MS = 15_000;
 
@@ -10,6 +11,7 @@ function messageOf(err) {
 
 function describeStartupError(err) {
   if (err instanceof ConfigError) return err.message;
+  if (err instanceof RedisConnectError) return err.message;
   if (err instanceof DbConnectError) {
     return `${messageOf(err)}\nCheck MONGODB_URI in .env and your IP in Atlas Network Access.`;
   }
@@ -20,6 +22,7 @@ async function main() {
   const config = loadConfig();
   const { port, stop } = await startServer(config);
   console.log('Connected to MongoDB');
+  console.log(`Connected to Redis at ${config.redisHost}:${config.redisPort}`);
   console.log(`Server listening on http://localhost:${port}`);
 
   async function shutdown() {

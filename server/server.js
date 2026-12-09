@@ -1,8 +1,10 @@
 import http from 'node:http';
 import { connectDb, disconnectDb } from './db.js';
 import { createApp } from './app.js';
+import { createQueue, checkRedis } from './queue.js';
 
 const FORCE_CLOSE_MS = 10_000;
+const REDIS_TIMEOUT_MS = 5_000;
 
 function listen(server, port) {
   return new Promise((resolve, reject) => {
@@ -27,22 +29,39 @@ function close(server) {
   });
 }
 
-export async function startServer({ port, mongodbUri, serverSelectionTimeoutMS }) {
+export async function startServer({
+  port,
+  mongodbUri,
+  serverSelectionTimeoutMS,
+  redisHost,
+  redisPort,
+  redisTimeoutMS = REDIS_TIMEOUT_MS,
+}) {
   await connectDb(mongodbUri, { serverSelectionTimeoutMS });
 
-  const server = http.createServer(createApp());
+  const queue = createQueue({ host: redisHost, port: redisPort, failFast: true });
+  async function undoStart() {
+    await queue.close().catch(() => {});
+    await disconnectDb().catch(() => {});
+  }
+
+  let server;
   try {
+    await checkRedis(queue, { host: redisHost, port: redisPort, timeoutMs: redisTimeoutMS });
+    server = http.createServer(createApp({ queue }));
     await listen(server, port);
   } catch (err) {
-    await disconnectDb().catch(() => {});
+    await undoStart();
     throw err;
   }
 
   let stopping = null;
   function stop() {
-    stopping ??= close(server).then(() => disconnectDb());
+    stopping ??= close(server)
+      .then(() => queue.close())
+      .then(() => disconnectDb());
     return stopping;
   }
 
-  return { server, port: server.address().port, stop };
+  return { server, port: server.address().port, queue, stop };
 }

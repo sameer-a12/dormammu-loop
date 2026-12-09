@@ -14,6 +14,13 @@ export class NotFoundError extends Error {
   }
 }
 
+export class ServiceUnavailableError extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = 'ServiceUnavailableError';
+  }
+}
+
 export function isObjectIdHex(id) {
   return typeof id === 'string' && /^[0-9a-f]{24}$/i.test(id);
 }

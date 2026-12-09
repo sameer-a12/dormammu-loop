@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import request from 'supertest';
 import mongoose from 'mongoose';
@@ -9,32 +9,41 @@ import { NodeRun } from '../server/models/nodeRun.js';
 import { buildGraph } from '../shared/graph.js';
 import { topologicalSort } from '../shared/topologicalSort.js';
 import { useMemoryMongo } from './helpers/memoryMongo.js';
+import { useRedis } from './helpers/redis.js';
+import { useTestWorker, waitForRun as waitForRunInDb } from './helpers/runs.js';
 
 useMemoryMongo();
+const redis = useRedis();
+const worker = useTestWorker(redis);
+
+let app = null;
+beforeAll(() => {
+  if (worker.queue) app = createApp({ queue: worker.queue });
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const app = createApp();
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
 const unknownId = () => String(new mongoose.Types.ObjectId());
 
-async function saveBranching() {
-  const res = await request(app).post('/api/workflows').send(fixture('workflow-4-branching.json'));
+const noRetries = (workflow) => ({
+  ...workflow,
+  nodes: workflow.nodes.map((node) => ({ ...node, config: { ...node.config, retries: 0 } })),
+});
+
+async function saveBranching(workflow = fixture('workflow-4-branching.json')) {
+  const res = await request(app).post('/api/workflows').send(workflow);
   expect(res.status).toBe(201);
   return res.body.id;
 }
 
 async function waitForRun(runId) {
-  const deadline = Date.now() + 5000;
-  for (;;) {
-    const res = await request(app).get(`/api/runs/${runId}`);
-    expect(res.status).toBe(200);
-    if (res.body.run.status !== 'running') return res.body;
-    if (Date.now() > deadline) throw new Error(`run ${runId} did not finish within 5 s`);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
+  await waitForRunInDb(runId);
+  const res = await request(app).get(`/api/runs/${runId}`);
+  expect(res.status).toBe(200);
+  return res.body;
 }
 
 function expectApiShape(item) {
@@ -163,7 +172,7 @@ describe('runs API', () => {
   });
 
   it('POST a run with no body: 202, input stored as null', async () => {
-    const id = await saveBranching();
+    const id = await saveBranching(noRetries(fixture('workflow-4-branching.json')));
     const start = await request(app).post(`/api/workflows/${id}/runs`);
     expect(start.status).toBe(202);
     const { run } = await waitForRun(start.body.runId);
@@ -190,7 +199,7 @@ describe('runs API', () => {
   });
 
   it('GET run history: each run has id and only the small fields', async () => {
-    const id = await saveBranching();
+    const id = await saveBranching(noRetries(fixture('workflow-4-branching.json')));
     const first = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 40 } });
     const second = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 20 } });
     await waitForRun(first.body.runId);
@@ -233,16 +242,39 @@ describe('errors', () => {
     expect(log.mock.calls[0]).toEqual(['Error: connect to mongodb://***@x failed: boom']);
   });
 
-  it('a run whose final write fails: the log gets one string with the message only', async () => {
+  it('createApp without a queue throws', () => {
+    expect(() => createApp()).toThrow(new TypeError('createApp needs a queue'));
+  });
+
+  it('queueing the run fails: 503 SERVICE_UNAVAILABLE, run stored failed, cause logged once with the password hidden', async () => {
     const id = await saveBranching();
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-    vi.spyOn(NodeRun, 'updateOne').mockRejectedValue(new Error('disk full'));
-    vi.spyOn(Run, 'updateOne').mockRejectedValue(new Error('write to mongodb://u:secret@x failed'));
+    const broken = { add: vi.fn().mockRejectedValue(new Error('connect to redis://u:secret@x failed')) };
 
-    const start = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 40 } });
-    expect(start.status).toBe(202);
+    const res = await request(createApp({ queue: broken })).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 40 } });
 
-    await vi.waitFor(() => expect(log).toHaveBeenCalled(), { timeout: 5000 });
-    expect(log.mock.calls).toEqual([[`run ${start.body.runId}: write to mongodb://***@x failed`]]);
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({
+      error: { code: 'SERVICE_UNAVAILABLE', message: 'could not queue the run, try again later' },
+    });
+    expect(JSON.stringify(res.body)).not.toMatch(/secret|redis:/);
+    expect(log.mock.calls).toEqual([['Error: connect to redis://***@x failed']]);
+    expect(await Run.findOne().lean()).toMatchObject({ status: 'failed' });
+  });
+
+  it('a trigger claim that matches nothing: 500 INTERNAL_ERROR, logged, run stored failed', async () => {
+    const id = await saveBranching();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const queue = { add: vi.fn() };
+    vi.spyOn(NodeRun, 'updateOne').mockResolvedValueOnce({ matchedCount: 0, modifiedCount: 0 });
+
+    const res = await request(createApp({ queue })).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 40 } });
+
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({ error: { code: 'INTERNAL_ERROR', message: 'internal server error' } });
+    const stored = await Run.findOne().lean();
+    expect(stored.status).toBe('failed');
+    expect(log.mock.calls).toEqual([[`Error: run ${stored._id}: the trigger node "start" could not be claimed`]]);
+    expect(queue.add).not.toHaveBeenCalled();
   });
 });

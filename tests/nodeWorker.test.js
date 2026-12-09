@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import mongoose from 'mongoose';
+import { UnrecoverableError } from 'bullmq';
 import { Run } from '../server/models/run.js';
 import { NodeRun } from '../server/models/nodeRun.js';
 import { jobIdFor } from '../server/queue.js';
@@ -294,7 +295,9 @@ describe('job handler: failures and healing', () => {
     const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi', temperature: 40 }, queue);
     vi.spyOn(NodeRun, 'updateOne').mockRejectedValueOnce(new Error('db down'));
 
-    await expect(handle(queue.waiting.shift())).rejects.toThrow('db down');
+    const err = await handle(queue.waiting.shift()).catch((e) => e);
+    expect(err.message).toBe('db down');
+    expect(err).not.toBeInstanceOf(UnrecoverableError);
 
     expect((await nodesOf(runId)).start.state).toBe('pending');
     expect((await Run.findById(runId).lean()).status).toBe('running');
@@ -323,31 +326,179 @@ describe('job handler: failures and healing', () => {
     expect((await Run.findById(runId).lean()).status).toBe('success');
   });
 
-  it('throws a clear error when the run does not exist', async () => {
+  it('throws a clear UnrecoverableError when the run does not exist', async () => {
     const handle = createJobHandler({ queue: fakeQueue(), services: noSleep() });
     const runId = String(newId());
 
-    await expect(handle({ data: { runId, nodeId: 'start' }, attemptsMade: 0 })).rejects.toThrow(`run ${runId} not found`);
+    const err = await handle({ data: { runId, nodeId: 'start' }, attemptsMade: 0 }).catch((e) => e);
+    expect(err).toBeInstanceOf(UnrecoverableError);
+    expect(err.message).toBe(`run ${runId} not found`);
   });
 
-  it('throws a clear error when the node is not in the run snapshot', async () => {
+  it('throws a clear UnrecoverableError when the node is not in the run snapshot', async () => {
     const queue = fakeQueue();
     const handle = createJobHandler({ queue, services: noSleep() });
     const runId = await setupQueuedRun(twoLeaves, null, queue);
 
-    await expect(handle({ data: { runId: String(runId), nodeId: 'ghost' }, attemptsMade: 0 })).rejects.toThrow(
-      `run ${runId}: node "ghost" is not in the run's snapshot`,
-    );
+    const err = await handle({ data: { runId: String(runId), nodeId: 'ghost' }, attemptsMade: 0 }).catch((e) => e);
+    expect(err).toBeInstanceOf(UnrecoverableError);
+    expect(err.message).toBe(`run ${runId}: node "ghost" is not in the run's snapshot`);
   });
 
-  it('throws a clear error when a NodeRun is missing, before changing anything', async () => {
+  it('throws a clear UnrecoverableError when a NodeRun is missing, before changing anything', async () => {
     const queue = fakeQueue();
     const handle = createJobHandler({ queue, services: noSleep() });
     const runId = await setupQueuedRun(twoLeaves, null, queue);
     await NodeRun.deleteOne({ runId, nodeId: 'b' });
 
-    await expect(handle(queue.waiting.shift())).rejects.toThrow(`run ${runId}: NodeRun for node "b" is missing`);
+    const err = await handle(queue.waiting.shift()).catch((e) => e);
+    expect(err).toBeInstanceOf(UnrecoverableError);
+    expect(err.message).toBe(`run ${runId}: NodeRun for node "b" is missing`);
     expect((await nodesOf(runId)).start.state).toBe('pending');
+  });
+});
+
+const flakyChain = (config) => ({
+  nodes: [
+    { id: 'start', type: 'manual' },
+    { id: 'flaky', type: 'flaky', config },
+    { id: 'after', type: 'transform', config: { set: { done: true } } },
+  ],
+  edges: [
+    { source: 'start', target: 'flaky' },
+    { source: 'flaky', target: 'after' },
+  ],
+});
+
+function attemptOf(job, attemptsMade) {
+  return { ...job, attemptsMade };
+}
+
+describe('job handler: retries', () => {
+  it('attempts 1 to 3 of 4 throw and keep the node running; attempt 4 saves failed and the DAG continues', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, services: noSleep() });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 99 }), { orderId: 'A1' }, queue);
+    await handle(queue.waiting.shift());
+    const flakyJob = queue.waiting.shift();
+    expect(flakyJob.opts.attempts).toBe(4);
+
+    for (const attemptsMade of [0, 1, 2]) {
+      const err = await handle(attemptOf(flakyJob, attemptsMade)).catch((e) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(err.message).toBe(`Flaky: planned failure (attempt ${attemptsMade + 1} of 99)`);
+      expect(err).not.toBeInstanceOf(UnrecoverableError);
+      const flaky = (await nodesOf(runId)).flaky;
+      expect(flaky).toMatchObject({
+        state: 'running',
+        attempts: attemptsMade + 1,
+        error: null,
+        lastError: { name: 'Error', message: `Flaky: planned failure (attempt ${attemptsMade + 1} of 99)` },
+        finishedAt: null,
+      });
+      expect(queue.waiting).toHaveLength(0);
+      expect((await Run.findById(runId).lean()).status).toBe('running');
+    }
+
+    await handle(attemptOf(flakyJob, 3));
+
+    const nodes = await nodesOf(runId);
+    const last = { name: 'Error', message: 'Flaky: planned failure (attempt 4 of 99)' };
+    expect(nodes.flaky).toMatchObject({ state: 'failed', attempts: 4, error: last, lastError: last });
+    expect(nodes.flaky.finishedAt).toBeInstanceOf(Date);
+    expect(nodes.after.state).toBe('skipped');
+    expect((await Run.findById(runId).lean()).status).toBe('failed');
+  });
+
+  it('Flaky with failTimes 2 succeeds on attempt 3, keeps the last error, and the run succeeds', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, services: noSleep() });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 2 }), { orderId: 'A1' }, queue);
+    await handle(queue.waiting.shift());
+    const flakyJob = queue.waiting.shift();
+
+    await expect(handle(attemptOf(flakyJob, 0))).rejects.toThrow('attempt 1 of 2');
+    await expect(handle(attemptOf(flakyJob, 1))).rejects.toThrow('attempt 2 of 2');
+    await handle(attemptOf(flakyJob, 2));
+    await drain(handle, queue);
+
+    const nodes = await nodesOf(runId);
+    expect(nodes.flaky).toMatchObject({
+      state: 'success',
+      attempts: 3,
+      error: null,
+      lastError: { name: 'Error', message: 'Flaky: planned failure (attempt 2 of 2)' },
+      output: { orderId: 'A1' },
+    });
+    expect(nodes.after.state).toBe('success');
+    expect((await Run.findById(runId).lean()).status).toBe('success');
+  });
+
+  it('startedAt is the start of the latest attempt', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, services: noSleep() });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 1 }), null, queue);
+    await handle(queue.waiting.shift());
+    const flakyJob = queue.waiting.shift();
+
+    await expect(handle(attemptOf(flakyJob, 0))).rejects.toThrow('attempt 1 of 1');
+    const firstStart = (await nodesOf(runId)).flaky.startedAt;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await handle(attemptOf(flakyJob, 1));
+
+    const flaky = (await nodesOf(runId)).flaky;
+    expect(flaky.state).toBe('success');
+    expect(flaky.startedAt.getTime()).toBeGreaterThan(firstStart.getTime());
+  });
+
+  it('an undeclared branch is final on attempt 1, even with attempts left', async () => {
+    const queue = fakeQueue();
+    const registry = {
+      ...executors,
+      conditional: { ...executors.conditional, execute: () => ({ branch: 'maybe', output: null }) },
+    };
+    const handle = createJobHandler({ queue, registry, services: noSleep() });
+    const runId = await setupQueuedRun(skipChain, { go: true }, queue);
+    await handle(queue.waiting.shift());
+    const condJob = queue.waiting.shift();
+    expect(condJob.opts.attempts).toBe(4);
+
+    await handle(condJob);
+
+    const nodes = await nodesOf(runId);
+    expect(nodes.cond).toMatchObject({ state: 'failed', attempts: 1 });
+    expect(nodes.cond.error.message).toMatch(/undeclared branch "maybe"/);
+    expect(await statesOf(runId)).toMatchObject({ a: 'skipped', b: 'skipped', c: 'skipped' });
+    expect((await Run.findById(runId).lean()).status).toBe('failed');
+  });
+
+  it('bad input (a parent output that is not plain JSON) is final on attempt 1', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, services: noSleep() });
+    const runId = await setupQueuedRun(twoLeaves, null, queue);
+    await handle(queue.waiting.shift());
+    await NodeRun.updateOne({ runId, nodeId: 'start' }, { $set: { output: { when: new Date(0) } } });
+    const aJob = queue.waiting.find((job) => job.data.nodeId === 'a');
+    expect(aJob.opts.attempts).toBe(4);
+
+    await handle(aJob);
+
+    const a = (await nodesOf(runId)).a;
+    expect(a).toMatchObject({ state: 'failed', attempts: 1 });
+    expect(a.error.message).toMatch(/^input must be plain JSON data: /);
+  });
+
+  it('a job without opts counts as one attempt, so a failure is final at once', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, services: noSleep() });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 99 }), null, queue);
+    await handle(queue.waiting.shift());
+    const { opts, ...withoutOpts } = queue.waiting.shift();
+    expect(opts.attempts).toBe(4);
+
+    await handle(withoutOpts);
+
+    expect((await nodesOf(runId)).flaky).toMatchObject({ state: 'failed', attempts: 1 });
   });
 });
 

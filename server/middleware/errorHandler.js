@@ -1,10 +1,14 @@
 import mongoose from 'mongoose';
-import { BadRequestError, NotFoundError } from '../errors.js';
+import { BadRequestError, NotFoundError, ServiceUnavailableError } from '../errors.js';
 import { hideCredentials } from '../db.js';
 
 function send(res, status, code, message, details) {
   const error = details === undefined ? { code, message } : { code, message, details };
   res.status(status).json({ error });
+}
+
+function logError(err) {
+  console.error(`${err?.name ?? 'Error'}: ${hideCredentials(err?.message ?? String(err))}`);
 }
 
 export function notFoundHandler(req, res) {
@@ -16,6 +20,10 @@ export function errorHandler(err, req, res, next) {
 
   if (err instanceof BadRequestError) return send(res, 400, 'BAD_REQUEST', err.message, err.details);
   if (err instanceof NotFoundError) return send(res, 404, 'NOT_FOUND', err.message);
+  if (err instanceof ServiceUnavailableError) {
+    logError(err.cause ?? err);
+    return send(res, 503, 'SERVICE_UNAVAILABLE', err.message);
+  }
   if (err?.type === 'entity.parse.failed') {
     return send(res, 400, 'INVALID_JSON', 'request body is not valid JSON');
   }
@@ -30,6 +38,6 @@ export function errorHandler(err, req, res, next) {
     return send(res, err.status, 'BAD_REQUEST', err.message);
   }
 
-  console.error(`${err?.name ?? 'Error'}: ${hideCredentials(err?.message ?? String(err))}`);
+  logError(err);
   return send(res, 500, 'INTERNAL_ERROR', 'internal server error');
 }

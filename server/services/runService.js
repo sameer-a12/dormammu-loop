@@ -1,55 +1,31 @@
 import { Workflow } from '../models/workflow.js';
 import { Run } from '../models/run.js';
 import { NodeRun } from '../models/nodeRun.js';
-import { runWorkflow, validateWorkflow } from '../../shared/engine.js';
+import { validateWorkflow, prepareWorkflow } from '../../shared/engine.js';
+import { toPlainError } from '../../shared/steps.js';
 import { buildGraph } from '../../shared/graph.js';
 import { topologicalSort } from '../../shared/topologicalSort.js';
 import { checkJsonData } from '../../shared/jsonData.js';
-import { BadRequestError, NotFoundError, isObjectIdHex } from '../errors.js';
+import { BadRequestError, NotFoundError, ServiceUnavailableError, isObjectIdHex } from '../errors.js';
+import { hideCredentials } from '../db.js';
+import { claimAndEnqueue } from '../queue.js';
 
 const RUN_HISTORY_LIMIT = 50;
 
-function toPlainError(err) {
-  if (err instanceof Error) return { name: err.name, message: err.message };
-  return { name: 'Error', message: String(err) };
-}
-
-async function saveNodeRun(record) {
-  const { runId, nodeId, ...fields } = record;
-  await NodeRun.updateOne({ runId, nodeId }, { $set: fields }, { upsert: true, runValidators: true });
-}
-
 async function markRunFailed(runId, err) {
-  await Run.updateOne(
-    { _id: runId },
-    { $set: { status: 'failed', error: toPlainError(err), finishedAt: new Date() } },
-    { runValidators: true },
-  );
-}
-
-async function execute(runId, snapshot, input, context) {
   try {
-    const result = await runWorkflow(snapshot, {
-      input,
-      context,
-      runId: String(runId),
-      onNodeUpdate: saveNodeRun,
-    });
-    // W6
     await Run.updateOne(
-      { _id: runId },
-      { $set: { status: result.status, finishedAt: new Date() } },
+      { _id: runId, status: 'running' },
+      { $set: { status: 'failed', error: toPlainError(err), finishedAt: new Date() } },
       { runValidators: true },
     );
-    return result.status;
-  } catch (err) {
-    await markRunFailed(runId, err);
-    return 'failed';
+  } catch (markErr) {
+    const reason = `${markErr?.name ?? 'Error'}: ${hideCredentials(markErr?.message ?? String(markErr))}`;
+    console.error(`run ${runId}: could not mark the run failed: ${reason}`);
   }
 }
 
-
-export async function startRun(workflowId, input, { context } = {}) {
+export async function startRun(workflowId, input, { queue } = {}) {
   if (!isObjectIdHex(workflowId)) throw new NotFoundError('workflow not found');
   const workflow = await Workflow.findById(workflowId).lean();
   if (!workflow) throw new NotFoundError('workflow not found');
@@ -61,18 +37,31 @@ export async function startRun(workflowId, input, { context } = {}) {
   const snapshot = { nodes: workflow.nodes, edges: workflow.edges };
   const errors = validateWorkflow(snapshot);
   if (errors.length > 0) throw new BadRequestError('workflow is no longer valid', errors);
+  const { graph, triggerId } = prepareWorkflow(snapshot);
 
   const run = await Run.create({ workflowId, snapshot, input: runInput, startedAt: new Date() });
 
   try {
     await NodeRun.insertMany(snapshot.nodes.map((node) => ({ runId: run._id, nodeId: node.id, state: 'pending' })));
   } catch (err) {
-    await markRunFailed(run._id, err).catch(() => {});
+    await markRunFailed(run._id, err);
     throw err;
   }
 
-  const done = execute(run._id, snapshot, runInput, context);
-  return { run: run.toObject(), done };
+  let claimed;
+  try {
+    claimed = await claimAndEnqueue(queue, run._id, graph.nodes.get(triggerId));
+  } catch (err) {
+    await markRunFailed(run._id, err);
+    throw new ServiceUnavailableError('could not queue the run, try again later', { cause: err });
+  }
+  if (!claimed) {
+    const err = new Error(`run ${run._id}: the trigger node "${triggerId}" could not be claimed`);
+    await markRunFailed(run._id, err);
+    throw err;
+  }
+
+  return { run: run.toObject() };
 }
 
 

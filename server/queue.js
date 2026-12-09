@@ -1,15 +1,21 @@
 import { Queue } from 'bullmq';
 import { NodeRun } from './models/nodeRun.js';
 import { NodeState } from '../shared/nodeStates.js';
+import { attemptsFor } from '../shared/retries.js';
 
 export const QUEUE_NAME = 'node-runs';
 export const JOB_NAME = 'run-node';
 
 export const jobOptions = Object.freeze({
-  attempts: 1,
   removeOnComplete: Object.freeze({ count: 1000 }),
   removeOnFail: Object.freeze({ count: 5000 }),
 });
+
+export const BACKOFF = Object.freeze({ type: 'exponential', delay: 1000, jitter: 0.5 });
+
+export function jobOptionsFor(node) {
+  return { ...jobOptions, attempts: attemptsFor(node), backoff: { ...BACKOFF } };
+}
 
 function logQueueError(err) {
   console.error(`Redis queue error: ${err?.message ?? String(err)}`);
@@ -55,23 +61,23 @@ export function jobIdFor(runId, nodeId) {
   return `${runId}-${nodeId}`;
 }
 
-export function addNodeJob(queue, runId, nodeId) {
+export function addNodeJob(queue, runId, node) {
   const id = String(runId);
-  return queue.add(JOB_NAME, { runId: id, nodeId }, { ...jobOptions, jobId: jobIdFor(id, nodeId) });
+  return queue.add(JOB_NAME, { runId: id, nodeId: node.id }, { ...jobOptionsFor(node), jobId: jobIdFor(id, node.id) });
 }
 
 function unclaimed(runId, nodeId) {
   return { runId, nodeId, state: NodeState.PENDING, queuedAt: null };
 }
 
-export async function claimAndEnqueue(queue, runId, nodeId) {
+export async function claimAndEnqueue(queue, runId, node) {
   const result = await NodeRun.updateOne(
-    unclaimed(runId, nodeId),
+    unclaimed(runId, node.id),
     { $set: { queuedAt: new Date() } },
     { upsert: false, runValidators: true },
   );
   if (result.matchedCount === 0) return false;
-  await addNodeJob(queue, runId, nodeId);
+  await addNodeJob(queue, runId, node);
   return true;
 }
 

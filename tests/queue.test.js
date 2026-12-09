@@ -5,6 +5,8 @@ import {
   QUEUE_NAME,
   JOB_NAME,
   jobOptions,
+  BACKOFF,
+  jobOptionsFor,
   createQueue,
   jobIdFor,
   addNodeJob,
@@ -31,6 +33,7 @@ afterAll(async () => {
 });
 
 const newId = () => new mongoose.Types.ObjectId();
+const node = (id, config) => ({ id, type: 'transform', ...(config && { config }) });
 
 function seed(runId, nodeId, fields = {}) {
   return NodeRun.create({ runId, nodeId, state: 'pending', ...fields });
@@ -56,8 +59,29 @@ describe('queue constants', () => {
   it('has one queue, one job name and the agreed job options', () => {
     expect(QUEUE_NAME).toBe('node-runs');
     expect(JOB_NAME).toBe('run-node');
-    expect(jobOptions).toEqual({ attempts: 1, removeOnComplete: { count: 1000 }, removeOnFail: { count: 5000 } });
+    expect(jobOptions).toEqual({ removeOnComplete: { count: 1000 }, removeOnFail: { count: 5000 } });
     expect(Object.isFrozen(jobOptions)).toBe(true);
+    expect(BACKOFF).toEqual({ type: 'exponential', delay: 1000, jitter: 0.5 });
+    expect(Object.isFrozen(BACKOFF)).toBe(true);
+  });
+});
+
+describe('jobOptionsFor', () => {
+  it('gives the remove options, the backoff, and attempts = retries + 1 (default 3 retries)', () => {
+    expect(jobOptionsFor(node('A'))).toEqual({
+      removeOnComplete: { count: 1000 },
+      removeOnFail: { count: 5000 },
+      attempts: 4,
+      backoff: { type: 'exponential', delay: 1000, jitter: 0.5 },
+    });
+    expect(jobOptionsFor(node('A', { retries: 0 })).attempts).toBe(1);
+    expect(jobOptionsFor(node('A', { retries: 10 })).attempts).toBe(11);
+  });
+
+  it('returns a new backoff object each time, so BACKOFF itself is never shared', () => {
+    const opts = jobOptionsFor(node('A'));
+    expect(opts.backoff).not.toBe(BACKOFF);
+    expect(Object.isFrozen(opts.backoff)).toBe(false);
   });
 });
 
@@ -147,7 +171,7 @@ describe('claimAndEnqueue', () => {
     const runId = newId();
     await seed(runId, 'A');
 
-    expect(await claimAndEnqueue(queue, runId, 'A')).toBe(true);
+    expect(await claimAndEnqueue(queue, runId, node('A'))).toBe(true);
 
     const doc = await findNode(runId, 'A');
     expect(doc.state).toBe('pending');
@@ -159,7 +183,8 @@ describe('claimAndEnqueue', () => {
     expect(jobs[0].name).toBe(JOB_NAME);
     expect(jobs[0].data).toEqual({ runId: String(runId), nodeId: 'A' });
     expect(jobs[0].opts).toMatchObject({
-      attempts: 1,
+      attempts: 4,
+      backoff: { type: 'exponential', delay: 1000, jitter: 0.5 },
       removeOnComplete: { count: 1000 },
       removeOnFail: { count: 5000 },
     });
@@ -168,10 +193,10 @@ describe('claimAndEnqueue', () => {
   it('loses a second time: returns false, keeps queuedAt and adds no job', async () => {
     const runId = newId();
     await seed(runId, 'A');
-    await claimAndEnqueue(queue, runId, 'A');
+    await claimAndEnqueue(queue, runId, node('A'));
     const firstQueuedAt = (await findNode(runId, 'A')).queuedAt;
 
-    expect(await claimAndEnqueue(queue, runId, 'A')).toBe(false);
+    expect(await claimAndEnqueue(queue, runId, node('A'))).toBe(false);
     expect((await findNode(runId, 'A')).queuedAt).toEqual(firstQueuedAt);
     expect(await jobsOf(runId)).toHaveLength(1);
   });
@@ -180,7 +205,7 @@ describe('claimAndEnqueue', () => {
     const runId = newId();
     await seed(runId, 'merge');
 
-    const results = await Promise.all(Array.from({ length: 10 }, () => claimAndEnqueue(queue, runId, 'merge')));
+    const results = await Promise.all(Array.from({ length: 10 }, () => claimAndEnqueue(queue, runId, node('merge'))));
 
     expect(results.filter(Boolean)).toHaveLength(1);
     expect(await jobsOf(runId)).toHaveLength(1);
@@ -190,14 +215,14 @@ describe('claimAndEnqueue', () => {
     const runId = newId();
     await seed(runId, 'A', { state });
 
-    expect(await claimAndEnqueue(queue, runId, 'A')).toBe(false);
+    expect(await claimAndEnqueue(queue, runId, node('A'))).toBe(false);
     expect(await jobsOf(runId)).toHaveLength(0);
   });
 
   it('loses on a NodeRun that does not exist and creates no document (no upsert)', async () => {
     const runId = newId();
 
-    expect(await claimAndEnqueue(queue, runId, 'ghost')).toBe(false);
+    expect(await claimAndEnqueue(queue, runId, node('ghost'))).toBe(false);
     expect(await NodeRun.countDocuments({ runId })).toBe(0);
     expect(await jobsOf(runId)).toHaveLength(0);
   });
@@ -208,10 +233,10 @@ describe('claimAndEnqueue', () => {
     await seed(run1, 'X');
     await seed(run2, 'X');
 
-    expect(await claimAndEnqueue(queue, run1, 'X')).toBe(true);
+    expect(await claimAndEnqueue(queue, run1, node('X'))).toBe(true);
     expect(await findNode(run2, 'X')).toMatchObject({ state: 'pending', queuedAt: null });
 
-    expect(await claimAndEnqueue(queue, run2, 'X')).toBe(true);
+    expect(await claimAndEnqueue(queue, run2, node('X'))).toBe(true);
     expect((await jobsOf(run1)).map((job) => job.id)).toEqual([jobIdFor(run1, 'X')]);
     expect((await jobsOf(run2)).map((job) => job.id)).toEqual([jobIdFor(run2, 'X')]);
   });
@@ -221,10 +246,10 @@ describe('claimAndEnqueue', () => {
     await seed(runId, 'A');
     const brokenQueue = { add: vi.fn().mockRejectedValue(new Error('Redis is down')) };
 
-    await expect(claimAndEnqueue(brokenQueue, runId, 'A')).rejects.toThrow('Redis is down');
+    await expect(claimAndEnqueue(brokenQueue, runId, node('A'))).rejects.toThrow('Redis is down');
 
     expect(await findNode(runId, 'A')).toMatchObject({ state: 'pending', queuedAt: expect.any(Date) });
-    expect(await claimAndEnqueue(queue, runId, 'A')).toBe(false);
+    expect(await claimAndEnqueue(queue, runId, node('A'))).toBe(false);
     expect(await jobsOf(runId)).toHaveLength(0);
   });
 });
@@ -247,7 +272,7 @@ describe('claimSkip', () => {
   it('a skip after a start loses, and the node stays claimed and pending', async () => {
     const runId = newId();
     await seed(runId, 'A');
-    await claimAndEnqueue(queue, runId, 'A');
+    await claimAndEnqueue(queue, runId, node('A'));
 
     expect(await claimSkip(runId, 'A')).toBe(false);
     expect(await findNode(runId, 'A')).toMatchObject({ state: 'pending', queuedAt: expect.any(Date) });
@@ -258,7 +283,7 @@ describe('claimSkip', () => {
     await seed(runId, 'A');
     await claimSkip(runId, 'A');
 
-    expect(await claimAndEnqueue(queue, runId, 'A')).toBe(false);
+    expect(await claimAndEnqueue(queue, runId, node('A'))).toBe(false);
     expect(await jobsOf(runId)).toHaveLength(0);
   });
 
@@ -266,7 +291,7 @@ describe('claimSkip', () => {
     const runId = newId();
     await seed(runId, 'A');
 
-    const [started, skipped] = await Promise.all([claimAndEnqueue(queue, runId, 'A'), claimSkip(runId, 'A')]);
+    const [started, skipped] = await Promise.all([claimAndEnqueue(queue, runId, node('A')), claimSkip(runId, 'A')]);
 
     expect(started).not.toBe(skipped);
     const doc = await findNode(runId, 'A');
@@ -292,13 +317,24 @@ describe('addNodeJob', () => {
   it('stores runId as a plain string and ignores a second add with the same jobId', async () => {
     const runId = newId();
 
-    const first = await addNodeJob(queue, runId, 'A');
-    const second = await addNodeJob(queue, runId, 'A');
+    const first = await addNodeJob(queue, runId, node('A'));
+    const second = await addNodeJob(queue, runId, node('A'));
 
     expect(second.id).toBe(first.id);
     const jobs = await jobsOf(runId);
     expect(jobs).toHaveLength(1);
     expect(typeof jobs[0].data.runId).toBe('string');
     expect(jobs[0].data.runId).toBe(runId.toHexString());
+  });
+
+  it("stores the node's own attempts and the backoff in Redis", async () => {
+    const runId = newId();
+
+    await addNodeJob(queue, runId, node('B', { retries: 2 }));
+    await addNodeJob(queue, runId, node('C', { retries: 0 }));
+
+    const byNode = Object.fromEntries((await jobsOf(runId)).map((job) => [job.data.nodeId, job.opts]));
+    expect(byNode.B).toMatchObject({ attempts: 3, backoff: { type: 'exponential', delay: 1000, jitter: 0.5 } });
+    expect(byNode.C).toMatchObject({ attempts: 1 });
   });
 });
