@@ -58,6 +58,16 @@ const alwaysFails = {
   edges: [{ source: 'start', target: 'flaky' }],
 };
 
+function delayed(ms) {
+  return {
+    nodes: [
+      { id: 'start', type: 'manual' },
+      { id: 'wait', type: 'delay', config: { ms } },
+    ],
+    edges: [{ source: 'start', target: 'wait' }],
+  };
+}
+
 function withTimeout(promise, ms, label) {
   let timer;
   const timeout = new Promise((resolve, reject) => {
@@ -248,6 +258,69 @@ describe('createNodeWorker with real Redis', () => {
       });
       const ownJob = await queue.getJob(jobIdFor(runId, 'flaky'));
       expect(await ownJob.getState()).toBe('completed');
+      expect(errors).toEqual([]);
+    } finally {
+      await worker.close();
+      await removeQueue(queue);
+      await removeQueue(deadLetters);
+    }
+  }, 10_000);
+
+  it('a waiting Delay node is a delayed job in Redis, pending with queuedAt set, and no worker holds it', async () => {
+    const name = uniqueQueueName('test-delay-waits');
+    const errors = [];
+    const startDone = signal();
+    const queue = createQueue({ ...REDIS_TEST, name, onError: (err) => errors.push(err) });
+    const deadLetters = deadLettersFor(name, (err) => errors.push(err));
+    const worker = testWorker(queue, deadLetters, { concurrency: 1, errors });
+    worker.on('completed', (job) => {
+      if (job.data.nodeId === 'start') startDone.fire();
+    });
+
+    try {
+      await worker.waitUntilReady();
+      const runId = await startTestRun(delayed(60_000), queue);
+      await withTimeout(startDone.fired, WAIT_TIMEOUT_MS, 'the start node finishing');
+
+      const job = await queue.getJob(jobIdFor(runId, 'wait'));
+      expect(await job.getState()).toBe('delayed');
+      expect(job.opts.delay).toBe(60_000);
+      expect(await queue.getActiveCount()).toBe(0);
+      const waiting = await NodeRun.findOne({ runId, nodeId: 'wait' }).lean();
+      expect(waiting.state).toBe('pending');
+      expect(waiting.queuedAt).toBeInstanceOf(Date);
+      expect(waiting.startedAt).toBeNull();
+
+      await job.promote();
+      const run = await waitForRun(runId, { timeoutMs: WAIT_TIMEOUT_MS });
+
+      expect(run.status).toBe('success');
+      expect(await NodeRun.findOne({ runId, nodeId: 'wait' }).lean()).toMatchObject({ state: 'success', attempts: 1 });
+      expect(errors).toEqual([]);
+    } finally {
+      await worker.close();
+      await removeQueue(queue);
+      await removeQueue(deadLetters);
+    }
+  }, 10_000);
+
+  it('a Delay node starts no earlier than ms after it was queued', async () => {
+    const name = uniqueQueueName('test-delay-runs');
+    const errors = [];
+    const queue = createQueue({ ...REDIS_TEST, name, onError: (err) => errors.push(err) });
+    const deadLetters = deadLettersFor(name, (err) => errors.push(err));
+    const worker = testWorker(queue, deadLetters, { concurrency: 1, errors });
+
+    try {
+      await worker.waitUntilReady();
+      const runId = await startTestRun(delayed(300), queue);
+
+      const run = await waitForRun(runId, { timeoutMs: WAIT_TIMEOUT_MS });
+
+      expect(run.status).toBe('success');
+      const wait = await NodeRun.findOne({ runId, nodeId: 'wait' }).lean();
+      expect(wait.state).toBe('success');
+      expect(wait.startedAt.getTime() - wait.queuedAt.getTime()).toBeGreaterThanOrEqual(300);
       expect(errors).toEqual([]);
     } finally {
       await worker.close();

@@ -4,6 +4,10 @@ import { NodeRun } from '../server/models/nodeRun.js';
 import {
   QUEUE_NAME,
   JOB_NAME,
+  DLQ_NAME,
+  DLQ_JOB_NAME,
+  deadLetterQueueName,
+  addDeadLetter,
   jobOptions,
   BACKOFF,
   jobOptionsFor,
@@ -34,6 +38,7 @@ afterAll(async () => {
 
 const newId = () => new mongoose.Types.ObjectId();
 const node = (id, config) => ({ id, type: 'transform', ...(config && { config }) });
+const delayNode = (id, ms) => ({ id, type: 'delay', config: { ms } });
 
 function seed(runId, nodeId, fields = {}) {
   return NodeRun.create({ runId, nodeId, state: 'pending', ...fields });
@@ -64,6 +69,48 @@ describe('queue constants', () => {
     expect(BACKOFF).toEqual({ type: 'exponential', delay: 1000, jitter: 0.5 });
     expect(Object.isFrozen(BACKOFF)).toBe(true);
   });
+
+  it('names the dead-letter queue after the main queue', () => {
+    expect(DLQ_NAME).toBe('node-runs-dlq');
+    expect(deadLetterQueueName('test-abc')).toBe('test-abc-dlq');
+    expect(DLQ_JOB_NAME).toBe('dead-node');
+  });
+});
+
+describe('addDeadLetter', () => {
+  it('stores one waiting entry with plain JSON data and ignores a second add for the same node', async () => {
+    const deadLetters = createQueue({ ...REDIS_TEST, name: uniqueQueueName('test-dlq'), onError: vi.fn() });
+    const runId = newId();
+    const failedAt = new Date('2026-12-09T10:15:02.123Z');
+    const entry = {
+      runId,
+      nodeId: 'flaky',
+      nodeType: 'flaky',
+      error: { name: 'Error', message: 'boom' },
+      attempts: 4,
+      failedAt,
+    };
+    try {
+      const first = await addDeadLetter(deadLetters, entry);
+      const second = await addDeadLetter(deadLetters, { ...entry, attempts: 99 });
+
+      expect(second.id).toBe(first.id);
+      const jobs = await deadLetters.getJobs(['waiting']);
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0].id).toBe(jobIdFor(runId, 'flaky'));
+      expect(jobs[0].name).toBe(DLQ_JOB_NAME);
+      expect(jobs[0].data).toEqual({
+        runId: runId.toHexString(),
+        nodeId: 'flaky',
+        nodeType: 'flaky',
+        error: { name: 'Error', message: 'boom' },
+        attempts: 4,
+        failedAt: '2026-12-09T10:15:02.123Z',
+      });
+    } finally {
+      await removeQueue(deadLetters);
+    }
+  });
 });
 
 describe('jobOptionsFor', () => {
@@ -82,6 +129,21 @@ describe('jobOptionsFor', () => {
     const opts = jobOptionsFor(node('A'));
     expect(opts.backoff).not.toBe(BACKOFF);
     expect(Object.isFrozen(opts.backoff)).toBe(false);
+  });
+
+  it("gives a Delay node its ms as the job's delay", () => {
+    expect(jobOptionsFor(delayNode('D', 2000))).toEqual({
+      removeOnComplete: { count: 1000 },
+      removeOnFail: { count: 5000 },
+      attempts: 4,
+      backoff: { type: 'exponential', delay: 1000, jitter: 0.5 },
+      delay: 2000,
+    });
+  });
+
+  it('gives no delay to a Delay node with ms 0, or to any other node', () => {
+    expect(jobOptionsFor(delayNode('D', 0))).not.toHaveProperty('delay');
+    expect(jobOptionsFor(node('A', { ms: 2000 }))).not.toHaveProperty('delay');
   });
 });
 
@@ -336,5 +398,19 @@ describe('addNodeJob', () => {
     const byNode = Object.fromEntries((await jobsOf(runId)).map((job) => [job.data.nodeId, job.opts]));
     expect(byNode.B).toMatchObject({ attempts: 3, backoff: { type: 'exponential', delay: 1000, jitter: 0.5 } });
     expect(byNode.C).toMatchObject({ attempts: 1 });
+  });
+
+  it('adds a Delay node as a delayed job and ignores a second add while it waits', async () => {
+    const runId = newId();
+
+    const first = await addNodeJob(queue, runId, delayNode('W', 60_000));
+    const second = await addNodeJob(queue, runId, delayNode('W', 60_000));
+
+    expect(second.id).toBe(first.id);
+    const delayed = (await queue.getJobs(['delayed'])).filter((job) => job.data.runId === String(runId));
+    expect(delayed).toHaveLength(1);
+    expect(delayed[0].opts.delay).toBe(60_000);
+    expect(await queue.getJobState(first.id)).toBe('delayed');
+    expect(await jobsOf(runId)).toEqual([]);
   });
 });

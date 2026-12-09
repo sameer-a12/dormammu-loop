@@ -4,7 +4,7 @@ import mongoose from 'mongoose';
 import { UnrecoverableError } from 'bullmq';
 import { Run } from '../server/models/run.js';
 import { NodeRun } from '../server/models/nodeRun.js';
-import { jobIdFor } from '../server/queue.js';
+import { jobIdFor, DLQ_JOB_NAME } from '../server/queue.js';
 import { createWorkflow } from '../server/services/workflowService.js';
 import { startRun } from '../server/services/runService.js';
 import { executors } from '../shared/executors/index.js';
@@ -129,7 +129,7 @@ const skipChain = {
 describe('job handler: demo workflows', () => {
   it('fixture 4, temperature 40: the true branch runs, the false branch is skipped, run success', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi', temperature: 40 }, queue);
 
     await drain(handle, queue);
@@ -154,7 +154,7 @@ describe('job handler: demo workflows', () => {
 
   it('fixture 4, temperature 20: the false branch runs, the true branch is skipped', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Oslo', temperature: 20 }, queue);
 
     await drain(handle, queue);
@@ -166,7 +166,7 @@ describe('job handler: demo workflows', () => {
 
   it('fixture 5: flaky fails, the independent branch succeeds, merge lists the failure, run failed', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(fixture('workflow-5-failure-isolation.json'), { orderId: 'A1' }, queue);
 
     await drain(handle, queue);
@@ -192,7 +192,7 @@ describe('job handler: demo workflows', () => {
   it('fixture 1 with a fake sleep: all five nodes succeed in order and sleep gets 2000 ms', async () => {
     const queue = fakeQueue();
     const services = noSleep();
-    const handle = createJobHandler({ queue, services });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services });
     const input = { orderId: 'A1', customer: { email: 'a@example.com' }, amount: 10 };
     const runId = await setupQueuedRun(fixture('workflow-1-linear-basics.json'), input, queue);
 
@@ -205,13 +205,49 @@ describe('job handler: demo workflows', () => {
     expect((await nodesOf(runId)).notify.output).toEqual({ to: 'a@example.com', orderId: 'A1', subject: 'Order received' });
     expect((await Run.findById(runId).lean()).status).toBe('success');
   });
+
+  it("fixture 1: only the Delay node's job gets a delay, its ms", async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
+    const input = { orderId: 'A1', customer: { email: 'a@example.com' }, amount: 10 };
+    await setupQueuedRun(fixture('workflow-1-linear-basics.json'), input, queue);
+
+    await drain(handle, queue);
+
+    const delays = Object.fromEntries(queue.all.map((job) => [job.data.nodeId, job.opts.delay]));
+    expect(delays).toEqual({ start: undefined, shape: undefined, wait: 2000, saveOrder: undefined, notify: undefined });
+  });
+
+  it('with no sleep passed in, the worker does not wait itself: a 24 hour Delay finishes at once', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue() });
+    const runId = await setupQueuedRun(
+      {
+        nodes: [
+          { id: 'start', type: 'manual' },
+          { id: 'wait', type: 'delay', config: { ms: 86_400_000 } },
+        ],
+        edges: [{ source: 'start', target: 'wait' }],
+      },
+      { a: 1 },
+      queue,
+    );
+
+    await drain(handle, queue);
+
+    expect(await statesOf(runId)).toEqual({ start: 'success', wait: 'success' });
+    expect((await nodesOf(runId)).wait.output).toEqual({ a: 1 });
+    expect(jobIdsFor(queue, 'wait')).toHaveLength(1);
+    expect(queue.all.find((job) => job.data.nodeId === 'wait').opts.delay).toBe(86_400_000);
+  });
 });
 
 describe('job handler: safe to run twice', () => {
-  it('handling every job again executes nothing again, adds no job and changes no finishedAt', async () => {
+  it('handling every job again executes nothing again, adds no job or DLQ entry and changes no finishedAt', async () => {
     const queue = fakeQueue();
+    const deadLetters = fakeQueue();
     const counting = countingSetup();
-    const handle = createJobHandler({ queue, registry: counting.registry, triggers: counting.triggers, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters, registry: counting.registry, triggers: counting.triggers, services: noSleep() });
     const runId = await setupQueuedRun(fixture('workflow-5-failure-isolation.json'), { orderId: 'A1' }, queue);
     await drain(handle, queue);
 
@@ -219,6 +255,7 @@ describe('job handler: safe to run twice', () => {
     const jobsBefore = queue.all.length;
     const nodesBefore = await nodesOf(runId);
     const runBefore = await Run.findById(runId).lean();
+    expect(deadLetters.all).toHaveLength(1);
 
     for (const job of [...queue.all]) await handle(job);
 
@@ -226,6 +263,7 @@ describe('job handler: safe to run twice', () => {
     expect(counting.calls).toEqual(callsBefore);
     expect(queue.all).toHaveLength(jobsBefore);
     expect(queue.waiting).toHaveLength(0);
+    expect(deadLetters.all).toHaveLength(1);
     const nodesAfter = await nodesOf(runId);
     for (const id of Object.keys(nodesBefore)) {
       expect(nodesAfter[id].finishedAt).toEqual(nodesBefore[id].finishedAt);
@@ -235,7 +273,7 @@ describe('job handler: safe to run twice', () => {
 
   it('two last nodes finishing at the same time write the run status exactly once', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(twoLeaves, null, queue);
     await handle(queue.waiting.shift());
     expect(queue.waiting.map((job) => job.data.nodeId)).toEqual(['a', 'b']);
@@ -258,7 +296,7 @@ describe('job handler: safe to run twice', () => {
   it('two Merge parents finishing at the same time queue the merge exactly once', async () => {
     const queue = fakeQueue();
     const counting = countingSetup();
-    const handle = createJobHandler({ queue, registry: counting.registry, triggers: counting.triggers, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), registry: counting.registry, triggers: counting.triggers, services: noSleep() });
     const runId = await setupQueuedRun(fixture('workflow-5-failure-isolation.json'), { orderId: 'A1' }, queue);
     await handle(queue.waiting.shift());
     expect(queue.waiting.map((job) => job.data.nodeId).sort()).toEqual(['clean', 'flaky']);
@@ -274,7 +312,7 @@ describe('job handler: safe to run twice', () => {
 
   it('a node left running by a crashed worker is executed again and the run finishes', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi', temperature: 40 }, queue);
     const crashedAt = new Date(Date.now() - 60_000);
     await NodeRun.updateOne({ runId, nodeId: 'start' }, { $set: { state: 'running', startedAt: crashedAt } });
@@ -291,7 +329,7 @@ describe('job handler: safe to run twice', () => {
 describe('job handler: failures and healing', () => {
   it('a database error makes the handler throw and the run stays running', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi', temperature: 40 }, queue);
     vi.spyOn(NodeRun, 'updateOne').mockRejectedValueOnce(new Error('db down'));
 
@@ -305,9 +343,9 @@ describe('job handler: failures and healing', () => {
 
   it('stopped right after a claim: the same job handled again adds the lost job and the run finishes', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const broken = brokenQueue();
-    const brokenHandle = createJobHandler({ queue: broken, services: noSleep() });
+    const brokenHandle = createJobHandler({ queue: broken, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi', temperature: 40 }, queue);
     const startJob = queue.waiting[0];
 
@@ -327,7 +365,7 @@ describe('job handler: failures and healing', () => {
   });
 
   it('throws a clear UnrecoverableError when the run does not exist', async () => {
-    const handle = createJobHandler({ queue: fakeQueue(), services: noSleep() });
+    const handle = createJobHandler({ queue: fakeQueue(), deadLetters: fakeQueue(), services: noSleep() });
     const runId = String(newId());
 
     const err = await handle({ data: { runId, nodeId: 'start' }, attemptsMade: 0 }).catch((e) => e);
@@ -337,7 +375,7 @@ describe('job handler: failures and healing', () => {
 
   it('throws a clear UnrecoverableError when the node is not in the run snapshot', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(twoLeaves, null, queue);
 
     const err = await handle({ data: { runId: String(runId), nodeId: 'ghost' }, attemptsMade: 0 }).catch((e) => e);
@@ -347,7 +385,7 @@ describe('job handler: failures and healing', () => {
 
   it('throws a clear UnrecoverableError when a NodeRun is missing, before changing anything', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(twoLeaves, null, queue);
     await NodeRun.deleteOne({ runId, nodeId: 'b' });
 
@@ -377,7 +415,7 @@ function attemptOf(job, attemptsMade) {
 describe('job handler: retries', () => {
   it('attempts 1 to 3 of 4 throw and keep the node running; attempt 4 saves failed and the DAG continues', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(flakyChain({ failTimes: 99 }), { orderId: 'A1' }, queue);
     await handle(queue.waiting.shift());
     const flakyJob = queue.waiting.shift();
@@ -412,7 +450,7 @@ describe('job handler: retries', () => {
 
   it('Flaky with failTimes 2 succeeds on attempt 3, keeps the last error, and the run succeeds', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(flakyChain({ failTimes: 2 }), { orderId: 'A1' }, queue);
     await handle(queue.waiting.shift());
     const flakyJob = queue.waiting.shift();
@@ -436,7 +474,7 @@ describe('job handler: retries', () => {
 
   it('startedAt is the start of the latest attempt', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(flakyChain({ failTimes: 1 }), null, queue);
     await handle(queue.waiting.shift());
     const flakyJob = queue.waiting.shift();
@@ -457,7 +495,7 @@ describe('job handler: retries', () => {
       ...executors,
       conditional: { ...executors.conditional, execute: () => ({ branch: 'maybe', output: null }) },
     };
-    const handle = createJobHandler({ queue, registry, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), registry, services: noSleep() });
     const runId = await setupQueuedRun(skipChain, { go: true }, queue);
     await handle(queue.waiting.shift());
     const condJob = queue.waiting.shift();
@@ -474,7 +512,7 @@ describe('job handler: retries', () => {
 
   it('bad input (a parent output that is not plain JSON) is final on attempt 1', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(twoLeaves, null, queue);
     await handle(queue.waiting.shift());
     await NodeRun.updateOne({ runId, nodeId: 'start' }, { $set: { output: { when: new Date(0) } } });
@@ -490,7 +528,7 @@ describe('job handler: retries', () => {
 
   it('a job without opts counts as one attempt, so a failure is final at once', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(flakyChain({ failTimes: 99 }), null, queue);
     await handle(queue.waiting.shift());
     const { opts, ...withoutOpts } = queue.waiting.shift();
@@ -505,7 +543,7 @@ describe('job handler: retries', () => {
 describe('job handler: walking through skipped nodes', () => {
   it('a skipped node makes its own children skipped too', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(skipChain, { go: true }, queue);
 
     await drain(handle, queue);
@@ -517,7 +555,7 @@ describe('job handler: walking through skipped nodes', () => {
 
   it('finishes the walk when another worker skipped a node and crashed before its children', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
     const runId = await setupQueuedRun(skipChain, { go: true }, queue);
     queue.waiting.length = 0;
     const done = new Date();
@@ -534,5 +572,123 @@ describe('job handler: walking through skipped nodes', () => {
     await drain(handle, queue);
     expect(await statesOf(runId)).toMatchObject({ a: 'success' });
     expect((await Run.findById(runId).lean()).status).toBe('success');
+  });
+});
+
+describe('job handler: dead-letter queue', () => {
+  it('createJobHandler without a deadLetters queue throws a TypeError', () => {
+    expect(() => createJobHandler({ queue: fakeQueue() })).toThrow(
+      new TypeError('createJobHandler needs a deadLetters queue'),
+    );
+  });
+
+  it('a final failure adds exactly one entry with the agreed data (fixture 5, retries 0)', async () => {
+    const queue = fakeQueue();
+    const deadLetters = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters, services: noSleep() });
+    const runId = await setupQueuedRun(fixture('workflow-5-failure-isolation.json'), { orderId: 'A1' }, queue);
+
+    await drain(handle, queue);
+
+    const flaky = (await nodesOf(runId)).flaky;
+    expect(deadLetters.all).toHaveLength(1);
+    const [entry] = deadLetters.all;
+    expect(entry.id).toBe(jobIdFor(runId, 'flaky'));
+    expect(entry.name).toBe(DLQ_JOB_NAME);
+    expect(entry.data).toEqual({
+      runId: String(runId),
+      nodeId: 'flaky',
+      nodeType: 'flaky',
+      error: { name: 'Error', message: 'Flaky: planned failure (attempt 1 of 99)' },
+      attempts: 1,
+      failedAt: flaky.finishedAt.toISOString(),
+    });
+  });
+
+  it('success and skipped nodes add no entry (fixture 4)', async () => {
+    const queue = fakeQueue();
+    const deadLetters = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters, services: noSleep() });
+    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi', temperature: 40 }, queue);
+
+    await drain(handle, queue);
+
+    expect(await statesOf(runId)).toMatchObject({ alert: 'success', normalLog: 'skipped' });
+    expect(deadLetters.all).toHaveLength(0);
+  });
+
+  it('attempts with retries left add no entry; the last attempt adds one', async () => {
+    const queue = fakeQueue();
+    const deadLetters = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters, services: noSleep() });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 99 }), null, queue);
+    await handle(queue.waiting.shift());
+    const flakyJob = queue.waiting.shift();
+
+    for (const attemptsMade of [0, 1, 2]) {
+      await expect(handle(attemptOf(flakyJob, attemptsMade))).rejects.toThrow('planned failure');
+      expect(deadLetters.all).toHaveLength(0);
+    }
+    await handle(attemptOf(flakyJob, 3));
+
+    expect(deadLetters.all).toHaveLength(1);
+    expect(deadLetters.all[0].data).toMatchObject({
+      runId: String(runId),
+      nodeId: 'flaky',
+      attempts: 4,
+      error: { message: 'Flaky: planned failure (attempt 4 of 99)' },
+    });
+  });
+
+  it('a failure retrying cannot fix is filed on attempt 1 of 4', async () => {
+    const queue = fakeQueue();
+    const deadLetters = fakeQueue();
+    const registry = {
+      ...executors,
+      conditional: { ...executors.conditional, execute: () => ({ branch: 'maybe', output: null }) },
+    };
+    const handle = createJobHandler({ queue, deadLetters, registry, services: noSleep() });
+    const runId = await setupQueuedRun(skipChain, { go: true }, queue);
+    await handle(queue.waiting.shift());
+    const condJob = queue.waiting.shift();
+    expect(condJob).toMatchObject({ attemptsMade: 0, opts: { attempts: 4 } });
+
+    await handle(condJob);
+
+    expect(deadLetters.all).toHaveLength(1);
+    expect(deadLetters.all[0].data).toMatchObject({
+      runId: String(runId),
+      nodeId: 'cond',
+      nodeType: 'conditional',
+      attempts: 1,
+      error: { message: expect.stringMatching(/undeclared branch "maybe"/) },
+    });
+  });
+
+  it('healing: the node is saved failed before the entry and before its children; a redelivery adds the lost entry', async () => {
+    const queue = fakeQueue();
+    const deadLetters = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters, services: noSleep() });
+    const brokenHandle = createJobHandler({ queue, deadLetters: brokenQueue(), services: noSleep() });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 99, retries: 0 }), null, queue);
+    await handle(queue.waiting.shift());
+    const flakyJob = queue.waiting.shift();
+
+    await expect(brokenHandle(flakyJob)).rejects.toThrow('Redis is down');
+
+    expect(await nodesOf(runId)).toMatchObject({
+      flaky: { state: 'failed', attempts: 1 },
+      after: { state: 'pending', queuedAt: null },
+    });
+    expect(deadLetters.all).toHaveLength(0);
+    expect((await Run.findById(runId).lean()).status).toBe('running');
+
+    await handle(flakyJob);
+
+    expect(deadLetters.all).toHaveLength(1);
+    expect(deadLetters.all[0].data).toMatchObject({ nodeId: 'flaky', attempts: 1 });
+    expect(deadLetters.all[0].data.failedAt).toBe((await nodesOf(runId)).flaky.finishedAt.toISOString());
+    expect(await statesOf(runId)).toEqual({ start: 'success', flaky: 'failed', after: 'skipped' });
+    expect((await Run.findById(runId).lean()).status).toBe('failed');
   });
 });

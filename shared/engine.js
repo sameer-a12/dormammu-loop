@@ -6,6 +6,7 @@ import { checkJsonData, checkNodeId } from './jsonData.js';
 import { triggers as defaultTriggers } from './triggers/index.js';
 import { executors as defaultExecutors } from './executors/index.js';
 import { toPlainError, decideNode, prepareNode, executeNode, finalRunStatus } from './steps.js';
+import { checkRetries } from './retries.js';
 
 export { defaultShouldSkip } from './steps.js';
 
@@ -172,8 +173,9 @@ function inspectWorkflow(graphJson, triggers, registry) {
 
   for (const [id, node] of graph.nodes) {
     const executor = Object.hasOwn(registry, node.type) ? registry[node.type] : null;
-    if (!executor?.validateConfig) continue;
-    for (const problem of executor.validateConfig(node.config ?? {})) {
+    const problems = [...checkRetries(node.config ?? {})];
+    if (executor?.validateConfig) problems.push(...executor.validateConfig(node.config ?? {}));
+    for (const problem of problems) {
       errors.push(`node "${id}": invalid config: ${problem}`);
     }
   }

@@ -6,8 +6,8 @@
     {
       "id": "flaky",
       "type": "flaky",
-      "description": "Always fails: failTimes 99 is more than any retry cap.",
-      "config": { "failTimes": 99 }
+      "description": "Always fails: failTimes 99 is more than any retry cap. retries 0, so it fails at once: this workflow shows failure isolation, not retries.",
+      "config": { "failTimes": 99, "retries": 0 }
     },
     {
       "id": "clean",

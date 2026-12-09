@@ -5,6 +5,13 @@ import { attemptsFor } from '../shared/retries.js';
 
 export const QUEUE_NAME = 'node-runs';
 export const JOB_NAME = 'run-node';
+export const DLQ_JOB_NAME = 'dead-node';
+
+export function deadLetterQueueName(name) {
+  return `${name}-dlq`;
+}
+
+export const DLQ_NAME = deadLetterQueueName(QUEUE_NAME);
 
 export const jobOptions = Object.freeze({
   removeOnComplete: Object.freeze({ count: 1000 }),
@@ -13,8 +20,16 @@ export const jobOptions = Object.freeze({
 
 export const BACKOFF = Object.freeze({ type: 'exponential', delay: 1000, jitter: 0.5 });
 
+function delayFor(node) {
+  const ms = node?.config?.ms;
+  return node?.type === 'delay' && Number.isInteger(ms) && ms > 0 ? ms : 0;
+}
+
 export function jobOptionsFor(node) {
-  return { ...jobOptions, attempts: attemptsFor(node), backoff: { ...BACKOFF } };
+  const options = { ...jobOptions, attempts: attemptsFor(node), backoff: { ...BACKOFF } };
+  const delay = delayFor(node);
+  if (delay > 0) options.delay = delay;
+  return options;
 }
 
 function logQueueError(err) {
@@ -64,6 +79,15 @@ export function jobIdFor(runId, nodeId) {
 export function addNodeJob(queue, runId, node) {
   const id = String(runId);
   return queue.add(JOB_NAME, { runId: id, nodeId: node.id }, { ...jobOptionsFor(node), jobId: jobIdFor(id, node.id) });
+}
+
+export function addDeadLetter(deadLetters, { runId, nodeId, nodeType, error, attempts, failedAt }) {
+  const id = String(runId);
+  return deadLetters.add(
+    DLQ_JOB_NAME,
+    { runId: id, nodeId, nodeType, error, attempts, failedAt: failedAt.toISOString() },
+    { jobId: jobIdFor(id, nodeId) },
+  );
 }
 
 function unclaimed(runId, nodeId) {

@@ -205,7 +205,7 @@ describe('executeNode', () => {
     expect(await call({ type: 'double' }, registry)).toEqual({ ok: true, output: { y: 4 }, branch: null });
   });
 
-  it('turns a thrown error into { ok: false, error } instead of throwing', async () => {
+  it('turns a thrown error into { ok: false, error, retryable: true } instead of throwing', async () => {
     const registry = {
       boom: {
         execute() {
@@ -221,10 +221,28 @@ describe('executeNode', () => {
     expect(await call({ type: 'boom' }, registry)).toEqual({
       ok: false,
       error: { name: 'TypeError', message: 'bad input' },
+      retryable: true,
     });
     expect(await call({ type: 'text' }, registry)).toEqual({
       ok: false,
       error: { name: 'Error', message: 'plain text' },
+      retryable: true,
+    });
+  });
+
+  it('marks a throwing trigger as retryable too', async () => {
+    const throwing = {
+      ...triggers,
+      manual: {
+        start() {
+          throw new Error('trigger broke');
+        },
+      },
+    };
+    expect(await call({ type: 'manual' }, {}, { triggers: throwing })).toEqual({
+      ok: false,
+      error: { name: 'Error', message: 'trigger broke' },
+      retryable: true,
     });
   });
 
@@ -237,7 +255,15 @@ describe('executeNode', () => {
     const registry = { pick: { branches: ['yes', 'no'], execute: () => ({ branch: 'maybe', output: null }) } };
     const result = await call({ type: 'pick' }, registry);
     expect(result.ok).toBe(false);
+    expect(result.retryable).toBe(false);
     expect(result.error.message).toMatch(/undeclared branch "maybe"/);
+  });
+
+  it('a branching executor that returns no "branch" is not retryable either', async () => {
+    const registry = { pick: { branches: ['yes', 'no'], execute: () => ({ output: 1 }) } };
+    const result = await call({ type: 'pick' }, registry);
+    expect(result).toMatchObject({ ok: false, retryable: false });
+    expect(result.error.message).toMatch(/returned no "branch"/);
   });
 
   it('turns an undefined output into null', async () => {
@@ -249,6 +275,7 @@ describe('executeNode', () => {
     const registry = { dated: { execute: () => ({ when: new Date(0) }) } };
     const result = await call({ type: 'dated' }, registry);
     expect(result.ok).toBe(false);
+    expect(result.retryable).toBe(false);
     expect(result.error.message).toMatch(/^output must be plain JSON data: /);
   });
 

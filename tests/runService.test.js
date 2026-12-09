@@ -16,7 +16,7 @@ import { useTestWorker, waitForRun } from './helpers/runs.js';
 
 useMemoryMongo();
 const redis = useRedis();
-const worker = useTestWorker(redis, { services: { sleep: async () => {} } });
+const worker = useTestWorker(redis);
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -29,6 +29,11 @@ const brokenQueue = (message = 'Redis is down') => ({ add: vi.fn().mockRejectedV
 const noRetries = (workflow) => ({
   ...workflow,
   nodes: workflow.nodes.map((node) => ({ ...node, config: { ...node.config, retries: 0 } })),
+});
+
+const shortDelays = (workflow) => ({
+  ...workflow,
+  nodes: workflow.nodes.map((node) => (node.type === 'delay' ? { ...node, config: { ...node.config, ms: 1 } } : node)),
 });
 
 async function saveFixture(name, change = (workflow) => workflow) {
@@ -112,8 +117,8 @@ describe('startRun: finished runs in MongoDB', () => {
     });
   });
 
-  it('workflow 1 (with a Delay, fake sleep): every node succeeds', async () => {
-    const id = await saveFixture('workflow-1-linear-basics.json');
+  it('workflow 1 (with its Delay shortened to 1 ms): every node succeeds', async () => {
+    const id = await saveFixture('workflow-1-linear-basics.json', shortDelays);
     const result = await runToEnd(id, { orderId: 'A-100', customer: { email: 'asha@example.com' }, amount: 499 });
 
     expect(result.stored.status).toBe('success');

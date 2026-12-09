@@ -17,9 +17,10 @@ import { decideNode, prepareNode, executeNode, finalRunStatus } from '../shared/
 import { NodeState, isFinal } from '../shared/nodeStates.js';
 import { triggers as defaultTriggers } from '../shared/triggers/index.js';
 import { executors as defaultExecutors } from '../shared/executors/index.js';
+import { createRecovery, startRecoveryLoop, RECOVERY_INTERVAL_MS } from './recovery.js';
 
 const silentLogger = Object.freeze({ info() {}, warn() {}, error() {} });
-const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const alreadyWaited = async () => {};
 
 const REDIS_TIMEOUT_MS = 5_000;
 const SHORT_RUN_ID_LENGTH = 4;
@@ -65,7 +66,7 @@ export function createJobHandler({
   services = {},
 }) {
   if (!deadLetters) throw new TypeError('createJobHandler needs a deadLetters queue');
-  const fullServices = { logger: silentLogger, sleep: realSleep, ...services };
+  const fullServices = { logger: silentLogger, sleep: alreadyWaited, ...services };
   const { logger } = fullServices;
 
   async function runOwnNode(job, run, graph, triggerId, nodeRuns) {
@@ -280,6 +281,7 @@ export async function startWorker({
   redisTimeoutMS = REDIS_TIMEOUT_MS,
   workerConcurrency,
   queueName = QUEUE_NAME,
+  recoveryIntervalMS = RECOVERY_INTERVAL_MS,
   services,
 }) {
   await connectDb(mongodbUri, { serverSelectionTimeoutMS });
@@ -303,15 +305,20 @@ export async function startWorker({
     services,
   });
 
+  const logger = services?.logger;
+  const { recoverOnce } = createRecovery({ queue, deadLetters, logger });
+  const recovery = startRecoveryLoop({ recoverOnce, intervalMs: recoveryIntervalMS, logger });
+
   let stopping = null;
   function stop() {
-    stopping ??= worker
-      .close()
+    stopping ??= recovery
+      .stop()
+      .then(() => worker.close())
       .then(() => queue.close())
       .then(() => deadLetters.close())
       .then(() => disconnectDb());
     return stopping;
   }
 
-  return { worker, queue, deadLetters, stop };
+  return { worker, queue, deadLetters, recovery, stop };
 }

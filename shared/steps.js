@@ -77,21 +77,28 @@ function unwrapBranchResult(raw, branches) {
 }
 
 export async function executeNode(node, { nodeId, input, parents, triggers, registry, services, runId, attempt }) {
+  const isTrigger = Object.hasOwn(triggers, node.type);
+  let executor = null;
+  let raw;
   try {
-    let raw;
-    let branch = null;
-    if (Object.hasOwn(triggers, node.type)) {
+    if (isTrigger) {
       raw = await triggers[node.type].start(structuredClone(input));
     } else {
-      const executor = registry[node.type];
+      executor = registry[node.type];
       const nodeContext = { ...services, runId, nodeId, parents, attempt };
       const config = structuredClone(node.config ?? {});
       raw = await executor.execute(structuredClone(input), config, nodeContext);
-      if (executor.branches !== undefined) {
-        const result = unwrapBranchResult(raw, executor.branches);
-        branch = result.branch;
-        raw = result.value;
-      }
+    }
+  } catch (err) {
+    return { ok: false, error: toPlainError(err), retryable: true };
+  }
+
+  try {
+    let branch = null;
+    if (executor?.branches !== undefined) {
+      const result = unwrapBranchResult(raw, executor.branches);
+      branch = result.branch;
+      raw = result.value;
     }
     if (raw === undefined) raw = null;
     const problems = checkJsonData(raw, { label: 'output' });
@@ -100,7 +107,7 @@ export async function executeNode(node, { nodeId, input, parents, triggers, regi
     }
     return { ok: true, output: structuredClone(raw), branch };
   } catch (err) {
-    return { ok: false, error: toPlainError(err) };
+    return { ok: false, error: toPlainError(err), retryable: false };
   }
 }
 
