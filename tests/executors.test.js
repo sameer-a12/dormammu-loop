@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { transform } from '../shared/executors/transform.js';
-import { delay } from '../shared/executors/delay.js';
+import { delay, MAX_DELAY_MS } from '../shared/executors/delay.js';
 import { conditional } from '../shared/executors/conditional.js';
 import { merge } from '../shared/executors/merge.js';
 import { flaky } from '../shared/executors/flaky.js';
@@ -109,12 +109,22 @@ describe('Delay executor', () => {
     expect(sleep).toHaveBeenCalledWith(0);
   });
 
+  it('allows the largest ms, 24 hours', async () => {
+    const sleep = vi.fn(async () => {});
+    expect(MAX_DELAY_MS).toBe(86_400_000);
+    expect(delay.validateConfig({ ms: MAX_DELAY_MS })).toEqual([]);
+    await delay.execute({}, { ms: MAX_DELAY_MS }, { sleep });
+    expect(sleep).toHaveBeenCalledWith(MAX_DELAY_MS);
+  });
+
   it.each([
     ['missing', {}],
     ['negative', { ms: -1 }],
     ['NaN', { ms: Number.NaN }],
     ['Infinity', { ms: Number.POSITIVE_INFINITY }],
     ['a string', { ms: '100' }],
+    ['not a whole number', { ms: 1.5 }],
+    ['over 24 hours', { ms: 86_400_001 }],
   ])('fails when ms is %s, without sleeping', async (_label, config) => {
     const sleep = vi.fn(async () => {});
     await expect(delay.execute({}, config, { sleep })).rejects.toThrow(/config\.ms/);

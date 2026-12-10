@@ -16,8 +16,10 @@ describe('validateWorkflow: valid workflows', () => {
   it.each([
     'workflow-1-linear-basics.json',
     'workflow-2-parallel-diamond.json',
+    'workflow-3-retry-demo.json',
     'workflow-4-branching.json',
     'workflow-5-failure-isolation.json',
+    'workflow-8-idempotency.json',
   ])('accepts %s', (file) => {
     expect(validateWorkflow(loadFixture(file))).toEqual([]);
   });
@@ -41,7 +43,7 @@ describe('validateWorkflow: returns the full list of problems', () => {
         expect.stringMatching(/^graph: contains a cycle/),
         'node "c": unknown type "sendEmail"',
         'node "a": invalid config: config needs "mapping" and/or "set"',
-        'node "b": invalid config: config.ms must be a finite number >= 0 (got -1)',
+        'node "b": invalid config: config.ms must be a whole number from 0 to 86400000 (got -1)',
       ]),
     );
   });
@@ -117,7 +119,7 @@ describe('runWorkflow uses the same checks', () => {
     };
     const err = await runWorkflow(graph, { registry: { ...executors, spy } }).catch((e) => e);
     expect(err).toBeInstanceOf(GraphValidationError);
-    expect(err.errors).toEqual(['node "d": invalid config: config.ms must be a finite number >= 0 (got soon)']);
+    expect(err.errors).toEqual(['node "d": invalid config: config.ms must be a whole number from 0 to 86400000 (got soon)']);
     expect(spy.execute).not.toHaveBeenCalled();
   });
 

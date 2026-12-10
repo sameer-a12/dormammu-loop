@@ -1,8 +1,10 @@
 
+export const MAX_DELAY_MS = 86_400_000;
+
 function checkConfig(config) {
   const ms = config?.ms;
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
-    return [`config.ms must be a finite number >= 0 (got ${String(ms)})`];
+  if (!Number.isInteger(ms) || ms < 0 || ms > MAX_DELAY_MS) {
+    return [`config.ms must be a whole number from 0 to ${MAX_DELAY_MS} (got ${String(ms)})`];
   }
   return [];
 }
