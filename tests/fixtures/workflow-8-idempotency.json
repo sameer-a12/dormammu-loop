@@ -1,0 +1,36 @@
+{
+  "name": "Idempotency and Worker Recovery",
+  "description": "Demo workflow 8: Manual -> Database Write -> Flaky (fails once) -> Send Email. A retry must never create a second database row.",
+  "nodes": [
+    { "id": "start", "type": "manual" },
+    {
+      "id": "saveOrder",
+      "type": "transform",
+      "description": "Stand-in for Database Write (real node in Milestone 8).",
+      "config": {
+        "mapping": { "orderId": "orderId", "email": "email", "amount": "amount" },
+        "set": { "saved": true }
+      }
+    },
+    {
+      "id": "flaky",
+      "type": "flaky",
+      "description": "Fails on attempt 1, succeeds on attempt 2.",
+      "config": { "failTimes": 1, "retries": 1 }
+    },
+    {
+      "id": "notify",
+      "type": "transform",
+      "description": "Stand-in for Send Email (real node in Milestone 8).",
+      "config": {
+        "mapping": { "to": "email", "orderId": "orderId" },
+        "set": { "subject": "Order saved" }
+      }
+    }
+  ],
+  "edges": [
+    { "source": "start", "target": "saveOrder" },
+    { "source": "saveOrder", "target": "flaky" },
+    { "source": "flaky", "target": "notify" }
+  ]
+}

@@ -12,6 +12,7 @@ import { buildGraph, GraphValidationError } from '../shared/graph.js';
 import { CycleError } from '../shared/topologicalSort.js';
 import { executors } from '../shared/executors/index.js';
 import { triggers } from '../shared/triggers/index.js';
+import { PermanentNodeError, NodeTimeoutError } from '../shared/nodeErrors.js';
 
 function loadFixture(name) {
   return JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
@@ -291,7 +292,25 @@ describe('executeNode', () => {
     expect(gotInput).not.toBe(input);
     expect(gotConfig).toEqual({ k: 1 });
     expect(gotConfig).not.toBe(node.config);
-    expect(gotContext).toEqual({ logger: 'L', runId: 'run1', nodeId: 'n1', parents, attempt: 3 });
+    expect(gotContext).toEqual({
+      logger: 'L',
+      runId: 'run1',
+      nodeId: 'n1',
+      parents,
+      attempt: 3,
+      idempotencyKey: 'run1:n1',
+      signal: expect.any(AbortSignal),
+    });
+  });
+
+  it('gives the same idempotencyKey "runId:nodeId" on every attempt, and a different one per node and per run', async () => {
+    const keys = [];
+    const registry = { spy: { execute: (input, config, context) => keys.push(context.idempotencyKey) } };
+    await call({ type: 'spy' }, registry, { attempt: 1 });
+    await call({ type: 'spy' }, registry, { attempt: 2 });
+    await call({ type: 'spy' }, registry, { nodeId: 'n2' });
+    await call({ type: 'spy' }, registry, { runId: 'run2' });
+    expect(keys).toEqual(['run1:n1', 'run1:n1', 'run1:n2', 'run2:n1']);
   });
 
   it('calls start() for a trigger instead of an executor', async () => {
@@ -299,6 +318,187 @@ describe('executeNode', () => {
       ok: true,
       output: { p: 1 },
       branch: null,
+    });
+  });
+});
+
+describe('node errors', () => {
+  it('PermanentNodeError is not retryable and is never named UnrecoverableError', () => {
+    const err = new PermanentNodeError('HTTP 404');
+    expect(err).toBeInstanceOf(Error);
+    expect(err.name).toBe('PermanentNodeError');
+    expect(err.message).toBe('HTTP 404');
+    expect(err.retryable).toBe(false);
+  });
+
+  it('NodeTimeoutError is retryable and puts the time in the message', () => {
+    const err = new NodeTimeoutError(60000);
+    expect(err).toBeInstanceOf(Error);
+    expect(err.name).toBe('NodeTimeoutError');
+    expect(err.message).toBe('node timed out after 60000 ms');
+    expect(err.retryable).toBe(true);
+  });
+});
+
+describe('executeNode: non-retryable errors and timeout', () => {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const never = () => new Promise(() => {});
+
+  function call(node, registry, overrides = {}) {
+    return executeNode(node, {
+      nodeId: 'n1',
+      input: { x: 2 },
+      parents: [],
+      triggers,
+      registry,
+      services: {},
+      runId: 'run1',
+      attempt: 1,
+      ...overrides,
+    });
+  }
+
+  it('a PermanentNodeError gives retryable: false', async () => {
+    const registry = {
+      notFound: {
+        execute() {
+          throw new PermanentNodeError('HTTP 404');
+        },
+      },
+    };
+    expect(await call({ type: 'notFound' }, registry)).toEqual({
+      ok: false,
+      error: { name: 'PermanentNodeError', message: 'HTTP 404' },
+      retryable: false,
+    });
+  });
+
+  it('any error with the property retryable: false is not retryable; retryable: true or missing is retryable', async () => {
+    const throwing = (retryable) => ({
+      async execute() {
+        const err = new Error('marked');
+        if (retryable !== undefined) err.retryable = retryable;
+        throw err;
+      },
+    });
+    const registry = { no: throwing(false), yes: throwing(true), unmarked: throwing(undefined) };
+    expect((await call({ type: 'no' }, registry)).retryable).toBe(false);
+    expect((await call({ type: 'yes' }, registry)).retryable).toBe(true);
+    expect((await call({ type: 'unmarked' }, registry)).retryable).toBe(true);
+  });
+
+  it('every executor gets a signal that is not aborted', async () => {
+    let signal;
+    const registry = {
+      spy: {
+        execute(input, config, context) {
+          signal = context.signal;
+        },
+      },
+    };
+    await call({ type: 'spy' }, registry);
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal.aborted).toBe(false);
+  });
+
+  it('a service named signal cannot replace the node signal', async () => {
+    let signal;
+    const registry = {
+      spy: {
+        execute(input, config, context) {
+          signal = context.signal;
+        },
+      },
+    };
+    await call({ type: 'spy' }, registry, { services: { signal: 'fake' } });
+    expect(signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('without timeoutMs there is no timer: a slow executor finishes normally', async () => {
+    const registry = {
+      slow: {
+        async execute() {
+          await wait(30);
+          return { done: true };
+        },
+      },
+    };
+    expect(await call({ type: 'slow' }, registry)).toEqual({ ok: true, output: { done: true }, branch: null });
+  });
+
+  it('an executor that finishes in time succeeds, and its signal is never aborted later', async () => {
+    let signal;
+    const registry = {
+      fast: {
+        execute(input, config, context) {
+          signal = context.signal;
+          return { done: true };
+        },
+      },
+    };
+    expect(await call({ type: 'fast' }, registry, { timeoutMs: 20 })).toEqual({
+      ok: true,
+      output: { done: true },
+      branch: null,
+    });
+    await wait(40);
+    expect(signal.aborted).toBe(false);
+  });
+
+  it('a timeout gives a retryable NodeTimeoutError and aborts the signal with that error as the reason', async () => {
+    let signal;
+    const registry = {
+      hang: {
+        execute(input, config, context) {
+          signal = context.signal;
+          return never();
+        },
+      },
+    };
+    expect(await call({ type: 'hang' }, registry, { timeoutMs: 20 })).toEqual({
+      ok: false,
+      error: { name: 'NodeTimeoutError', message: 'node timed out after 20 ms' },
+      retryable: true,
+    });
+    expect(signal.aborted).toBe(true);
+    expect(signal.reason).toBeInstanceOf(NodeTimeoutError);
+    expect(signal.reason.message).toBe('node timed out after 20 ms');
+  });
+
+  it('after a timeout the late result is ignored and a late rejection is swallowed', async () => {
+    const late = vi.fn();
+    const registry = {
+      lateResult: {
+        async execute() {
+          await wait(40);
+          late('result');
+          return { late: true };
+        },
+      },
+      lateError: {
+        async execute() {
+          await wait(40);
+          late('error');
+          throw new Error('too late');
+        },
+      },
+    };
+    const first = await call({ type: 'lateResult' }, registry, { timeoutMs: 10 });
+    const second = await call({ type: 'lateError' }, registry, { timeoutMs: 10 });
+    await wait(80);
+
+    expect(late).toHaveBeenCalledWith('result');
+    expect(late).toHaveBeenCalledWith('error');
+    expect(first).toMatchObject({ ok: false, error: { name: 'NodeTimeoutError' }, retryable: true });
+    expect(second).toMatchObject({ ok: false, error: { name: 'NodeTimeoutError' }, retryable: true });
+  });
+
+  it('the timer covers triggers too', async () => {
+    const hanging = { ...triggers, manual: { start: never } };
+    expect(await call({ type: 'manual' }, {}, { triggers: hanging, timeoutMs: 20 })).toEqual({
+      ok: false,
+      error: { name: 'NodeTimeoutError', message: 'node timed out after 20 ms' },
+      retryable: true,
     });
   });
 });

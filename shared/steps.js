@@ -1,5 +1,6 @@
 import { NodeState, isFinal } from './nodeStates.js';
 import { checkJsonData } from './jsonData.js';
+import { NodeTimeoutError } from './nodeErrors.js';
 
 function quoteList(values) {
   return values.map((v) => `"${v}"`).join(', ');
@@ -76,21 +77,46 @@ function unwrapBranchResult(raw, branches) {
   return { branch: raw.branch, value: raw.output };
 }
 
-export async function executeNode(node, { nodeId, input, parents, triggers, registry, services, runId, attempt }) {
+function withTimeout(work, timeoutMs, controller) {
+  if (timeoutMs === undefined) return work;
+  let timer;
+  const timedOut = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new NodeTimeoutError(timeoutMs);
+      controller.abort(err);
+      reject(err);
+    }, timeoutMs);
+  });
+  return Promise.race([work, timedOut]).finally(() => clearTimeout(timer));
+}
+
+export async function executeNode(
+  node,
+  { nodeId, input, parents, triggers, registry, services, runId, attempt, timeoutMs },
+) {
   const isTrigger = Object.hasOwn(triggers, node.type);
-  let executor = null;
+  const executor = isTrigger ? null : registry[node.type];
+  const controller = new AbortController();
+  const start = async () => {
+    if (isTrigger) return triggers[node.type].start(structuredClone(input));
+    const nodeContext = {
+      ...services,
+      runId,
+      nodeId,
+      parents,
+      attempt,
+      idempotencyKey: `${runId}:${nodeId}`,
+      signal: controller.signal,
+    };
+    const config = structuredClone(node.config ?? {});
+    return executor.execute(structuredClone(input), config, nodeContext);
+  };
+
   let raw;
   try {
-    if (isTrigger) {
-      raw = await triggers[node.type].start(structuredClone(input));
-    } else {
-      executor = registry[node.type];
-      const nodeContext = { ...services, runId, nodeId, parents, attempt };
-      const config = structuredClone(node.config ?? {});
-      raw = await executor.execute(structuredClone(input), config, nodeContext);
-    }
+    raw = await withTimeout(start(), timeoutMs, controller);
   } catch (err) {
-    return { ok: false, error: toPlainError(err), retryable: true };
+    return { ok: false, error: toPlainError(err), retryable: err?.retryable !== false };
   }
 
   try {

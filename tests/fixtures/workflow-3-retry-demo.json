@@ -1,0 +1,26 @@
+{
+  "name": "Retry Demo",
+  "description": "Demo workflow 3: Manual -> Flaky (fails twice, then succeeds) -> Send Email. Shows retries with exponential backoff and jitter.",
+  "nodes": [
+    { "id": "start", "type": "manual" },
+    {
+      "id": "flaky",
+      "type": "flaky",
+      "description": "Fails on attempts 1 and 2, succeeds on attempt 3. retries 3 (the default, written out) allows 4 attempts.",
+      "config": { "failTimes": 2, "retries": 3 }
+    },
+    {
+      "id": "notify",
+      "type": "transform",
+      "description": "Stand-in for Send Email (real node in Milestone 8).",
+      "config": {
+        "mapping": { "to": "email", "orderId": "orderId" },
+        "set": { "subject": "Order processed after retries" }
+      }
+    }
+  ],
+  "edges": [
+    { "source": "start", "target": "flaky" },
+    { "source": "flaky", "target": "notify" }
+  ]
+}
