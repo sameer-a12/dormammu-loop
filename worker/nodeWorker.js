@@ -22,6 +22,7 @@ import { createRecovery, startRecoveryLoop, RECOVERY_INTERVAL_MS } from './recov
 const silentLogger = Object.freeze({ info() {}, warn() {}, error() {} });
 const alreadyWaited = async () => {};
 
+export const NODE_TIMEOUT_MS = 60_000;
 const REDIS_TIMEOUT_MS = 5_000;
 const SHORT_RUN_ID_LENGTH = 4;
 
@@ -64,6 +65,7 @@ export function createJobHandler({
   registry = defaultExecutors,
   triggers = defaultTriggers,
   services = {},
+  nodeTimeoutMs = NODE_TIMEOUT_MS,
 }) {
   if (!deadLetters) throw new TypeError('createJobHandler needs a deadLetters queue');
   const fullServices = { logger: silentLogger, sleep: alreadyWaited, ...services };
@@ -101,6 +103,7 @@ export function createJobHandler({
           services: fullServices,
           runId,
           attempt,
+          timeoutMs: nodeTimeoutMs,
         });
 
     if (!result.ok && result.retryable && !isLastAttempt) {
@@ -263,10 +266,11 @@ export function createNodeWorker({
   registry,
   triggers,
   services,
+  nodeTimeoutMs,
   onError = logWorkerError,
   onFailed = logFailedJob,
 }) {
-  const handler = createJobHandler({ queue, deadLetters, registry, triggers, services });
+  const handler = createJobHandler({ queue, deadLetters, registry, triggers, services, nodeTimeoutMs });
   const worker = new Worker(queue.name, handler, { connection: { host, port }, concurrency });
   worker.on('error', onError);
   worker.on('failed', onFailed);

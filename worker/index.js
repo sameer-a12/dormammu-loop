@@ -24,6 +24,7 @@ async function main() {
   console.log('Connected to MongoDB');
   console.log(`Connected to Redis at ${config.redisHost}:${config.redisPort}`);
   console.log(`Worker ready (concurrency ${config.workerConcurrency})`);
+  console.log('Recovery runs at start and every 60 s');
 
   async function shutdown() {
     console.log('Shutting down, waiting for jobs in progress...');
