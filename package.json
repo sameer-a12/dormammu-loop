@@ -12,6 +12,8 @@
     "dev": "node --watch --env-file-if-exists=.env server/index.js",
     "worker": "node --env-file-if-exists=.env worker/index.js",
     "worker:dev": "node --watch --env-file-if-exists=.env worker/index.js",
+    "demo:kill": "node --env-file-if-exists=.env tests/demo/killWorker.js",
+    "mock": "node tests/mock/index.js",
     "test": "vitest run",
     "test:watch": "vitest"
   },
