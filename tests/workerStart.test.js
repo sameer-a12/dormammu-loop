@@ -7,6 +7,9 @@ import { createQueue, deadLetterQueueName, RedisConnectError } from '../server/q
 import { createWorkflow } from '../server/services/workflowService.js';
 import { startRun } from '../server/services/runService.js';
 import { startWorker } from '../worker/nodeWorker.js';
+import { Record } from '../server/models/record.js';
+import { NodeRun } from '../server/models/nodeRun.js';
+import { startMockApi } from './mock/mockApi.js';
 import { useRedis, REDIS_TEST, uniqueQueueName, removeQueue } from './helpers/redis.js';
 import { waitForRun } from './helpers/runs.js';
 
@@ -110,6 +113,127 @@ describe('startWorker', () => {
       const finished = await waitForRun(run._id);
       expect(finished.status).toBe('success');
       expect(lines).toContain('warn: recovery: node start: job added again (it was missing)');
+    } finally {
+      await stop();
+      await removeQueue(createQueue({ ...REDIS_TEST, name: queueName }));
+      await removeQueue(createQueue({ ...REDIS_TEST, name: deadLetterQueueName(queueName) }));
+    }
+  }, WORKER_TEST_MS);
+
+  it('passes the real record service: a Database Write run leaves one row in records', async () => {
+    const queueName = uniqueQueueName('test-worker-db-write');
+    const { queue, stop } = await startWorker({
+      mongodbUri: mongo.getUri('worker-db-write-test'),
+      redisHost: REDIS_TEST.host,
+      redisPort: REDIS_TEST.port,
+      workerConcurrency: 1,
+      queueName,
+    });
+
+    try {
+      const saved = await createWorkflow({
+        name: 'database write test',
+        nodes: [
+          { id: 'start', type: 'manual' },
+          { id: 'save', type: 'databaseWrite', config: { table: 'orders' } },
+        ],
+        edges: [{ source: 'start', target: 'save' }],
+      });
+      const { run } = await startRun(String(saved._id), { orderId: 'A1' }, { queue });
+
+      const finished = await waitForRun(run._id);
+      expect(finished.status).toBe('success');
+      const rows = await Record.find({ runId: run._id }).lean();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ nodeId: 'save', table: 'orders', data: { orderId: 'A1' } });
+    } finally {
+      await stop();
+      await removeQueue(createQueue({ ...REDIS_TEST, name: queueName }));
+      await removeQueue(createQueue({ ...REDIS_TEST, name: deadLetterQueueName(queueName) }));
+    }
+  }, WORKER_TEST_MS);
+
+  async function runWeatherWorkflow({ allowLocalHttp, label }) {
+    const queueName = uniqueQueueName(`test-worker-http-${label}`);
+    const mock = await startMockApi({ port: 0 });
+    const options = {
+      mongodbUri: mongo.getUri(`worker-http-${label}-test`),
+      redisHost: REDIS_TEST.host,
+      redisPort: REDIS_TEST.port,
+      workerConcurrency: 1,
+      queueName,
+    };
+    if (allowLocalHttp !== undefined) options.allowLocalHttp = allowLocalHttp;
+    const { queue, stop } = await startWorker(options);
+
+    try {
+      const saved = await createWorkflow({
+        name: `http request test ${label}`,
+        nodes: [
+          { id: 'start', type: 'manual' },
+          { id: 'weather', type: 'httpRequest', config: { method: 'GET', url: `${mock.url}/weather`, query: { city: 'city' } } },
+        ],
+        edges: [{ source: 'start', target: 'weather' }],
+      });
+      const { run } = await startRun(String(saved._id), { city: 'Delhi' }, { queue });
+      const finished = await waitForRun(run._id);
+      const weather = await NodeRun.findOne({ runId: run._id, nodeId: 'weather' }).lean();
+      return { finished, weather };
+    } finally {
+      await stop();
+      await mock.close();
+      await removeQueue(createQueue({ ...REDIS_TEST, name: queueName }));
+      await removeQueue(createQueue({ ...REDIS_TEST, name: deadLetterQueueName(queueName) }));
+    }
+  }
+
+  it('passes the real HTTP client, blocking loopback by default: the request fails at once', async () => {
+    const { finished, weather } = await runWeatherWorkflow({ label: 'blocked' });
+
+    expect(finished.status).toBe('failed');
+    expect(weather).toMatchObject({
+      state: 'failed',
+      attempts: 1,
+      error: { name: 'PermanentNodeError', message: 'blocked address 127.0.0.1: loopback (127.0.0.0/8)' },
+    });
+  }, WORKER_TEST_MS);
+
+  it('with allowLocalHttp true the same request reaches the mock API and the run succeeds', async () => {
+    const { finished, weather } = await runWeatherWorkflow({ allowLocalHttp: true, label: 'allowed' });
+
+    expect(finished.status).toBe('success');
+    expect(weather.output).toEqual({ status: 200, body: { city: 'Delhi', temperature: 40, unit: 'C' } });
+  }, WORKER_TEST_MS);
+
+  it('without smtp no email service is wired: a Send Email node fails at once', async () => {
+    const queueName = uniqueQueueName('test-worker-no-smtp');
+    const { queue, stop } = await startWorker({
+      mongodbUri: mongo.getUri('worker-no-smtp-test'),
+      redisHost: REDIS_TEST.host,
+      redisPort: REDIS_TEST.port,
+      workerConcurrency: 1,
+      queueName,
+    });
+
+    try {
+      const saved = await createWorkflow({
+        name: 'send email without smtp',
+        nodes: [
+          { id: 'start', type: 'manual' },
+          { id: 'notify', type: 'sendEmail', config: { to: 'ops@example.com', subject: 'Hi' } },
+        ],
+        edges: [{ source: 'start', target: 'notify' }],
+      });
+      const { run } = await startRun(String(saved._id), { orderId: 'A1' }, { queue });
+
+      const finished = await waitForRun(run._id);
+      expect(finished.status).toBe('failed');
+      const notify = await NodeRun.findOne({ runId: run._id, nodeId: 'notify' }).lean();
+      expect(notify).toMatchObject({
+        state: 'failed',
+        attempts: 1,
+        error: { name: 'PermanentNodeError', message: 'Send Email: no email service configured' },
+      });
     } finally {
       await stop();
       await removeQueue(createQueue({ ...REDIS_TEST, name: queueName }));

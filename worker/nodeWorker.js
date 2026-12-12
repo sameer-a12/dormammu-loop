@@ -19,6 +19,8 @@ import { triggers as defaultTriggers } from '../shared/triggers/index.js';
 import { executors as defaultExecutors } from '../shared/executors/index.js';
 import { createRecovery, startRecoveryLoop, RECOVERY_INTERVAL_MS } from './recovery.js';
 import { createRecordService } from '../server/services/recordService.js';
+import { createHttpClient } from '../server/services/httpClient.js';
+import { createEmailService, smtpTransportOptions } from '../server/services/emailService.js';
 
 const silentLogger = Object.freeze({ info() {}, warn() {}, error() {} });
 const alreadyWaited = async () => {};
@@ -287,6 +289,8 @@ export async function startWorker({
   workerConcurrency,
   queueName = QUEUE_NAME,
   recoveryIntervalMS = RECOVERY_INTERVAL_MS,
+  allowLocalHttp = false,
+  smtp = null,
   services,
 }) {
   await connectDb(mongodbUri, { serverSelectionTimeoutMS });
@@ -307,7 +311,12 @@ export async function startWorker({
     host: redisHost,
     port: redisPort,
     concurrency: workerConcurrency,
-    services: { db: createRecordService(), ...services },
+    services: {
+      db: createRecordService(),
+      http: createHttpClient({ allowLocalHttp }),
+      ...(smtp ? { email: createEmailService({ from: smtp.from, transport: smtpTransportOptions(smtp) }) } : {}),
+      ...services,
+    },
   });
 
   const logger = services?.logger;

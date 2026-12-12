@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeAll, afterAll } from 'vitest';
 import { readFileSync } from 'node:fs';
 import mongoose from 'mongoose';
 import { UnrecoverableError } from 'bullmq';
@@ -13,6 +13,9 @@ import { createJobHandler, NODE_TIMEOUT_MS } from '../worker/nodeWorker.js';
 import { PermanentNodeError } from '../shared/nodeErrors.js';
 import { Record } from '../server/models/record.js';
 import { createRecordService } from '../server/services/recordService.js';
+import { createHttpClient } from '../server/services/httpClient.js';
+import { createEmailService } from '../server/services/emailService.js';
+import { startMockApi } from './mock/mockApi.js';
 import { useMemoryMongo } from './helpers/memoryMongo.js';
 
 useMemoryMongo();
@@ -731,6 +734,162 @@ describe('job handler: Database Write with the real record service', () => {
 
     expect(db.writeRecord).toHaveBeenCalledTimes(1);
     expect(await Record.countDocuments({ runId })).toBe(1);
+  });
+});
+
+describe('job handler: HTTP Request with the real client and the mock API', () => {
+  let mock;
+
+  beforeAll(async () => {
+    mock = await startMockApi({ port: 0 });
+  });
+
+  afterAll(async () => {
+    await mock?.close();
+  });
+
+  const weatherBranch = () => ({
+    nodes: [
+      { id: 'start', type: 'manual' },
+      { id: 'weather', type: 'httpRequest', config: { method: 'GET', url: `${mock.url}/weather`, query: { city: 'city' } } },
+      { id: 'isHot', type: 'conditional', config: { path: 'body.temperature', operator: 'gt', value: 35 } },
+      { id: 'alert', type: 'transform', config: { set: { alert: true } } },
+      { id: 'normal', type: 'transform', config: { set: { alert: false } } },
+    ],
+    edges: [
+      { source: 'start', target: 'weather' },
+      { source: 'weather', target: 'isHot' },
+      { source: 'isHot', target: 'alert', branch: 'true' },
+      { source: 'isHot', target: 'normal', branch: 'false' },
+    ],
+  });
+
+  const realHttp = () => ({ http: createHttpClient({ allowLocalHttp: true }) });
+
+  it('Delhi: the response feeds the Conditional, the true branch runs, the false branch is skipped', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: realHttp() });
+    const runId = await setupQueuedRun(weatherBranch(), { city: 'Delhi' }, queue);
+
+    await drain(handle, queue);
+
+    expect(await statesOf(runId)).toEqual({
+      start: 'success',
+      weather: 'success',
+      isHot: 'success',
+      alert: 'success',
+      normal: 'skipped',
+    });
+    const nodes = await nodesOf(runId);
+    expect(nodes.weather.output).toEqual({ status: 200, body: { city: 'Delhi', temperature: 40, unit: 'C' } });
+    expect(nodes.isHot.branch).toBe('true');
+    expect((await Run.findById(runId).lean()).status).toBe('success');
+  });
+
+  it('Paris: a 404 fails the node on attempt 1 of 4 with one DLQ entry, its children are skipped', async () => {
+    const queue = fakeQueue();
+    const deadLetters = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters, services: realHttp() });
+    const runId = await setupQueuedRun(weatherBranch(), { city: 'Paris' }, queue);
+
+    await drain(handle, queue);
+
+    const weatherJob = queue.all.find((job) => job.data.nodeId === 'weather');
+    expect(weatherJob.opts.attempts).toBe(4);
+    const notFound = {
+      name: 'PermanentNodeError',
+      message: `HTTP Request: GET ${new URL(mock.url).host}/weather returned 404`,
+    };
+    const nodes = await nodesOf(runId);
+    expect(nodes.weather).toMatchObject({ state: 'failed', attempts: 1, error: notFound });
+    expect(await statesOf(runId)).toMatchObject({ isHot: 'skipped', alert: 'skipped', normal: 'skipped' });
+    expect(deadLetters.all).toHaveLength(1);
+    expect(deadLetters.all[0].data).toMatchObject({ nodeId: 'weather', nodeType: 'httpRequest', error: notFound, attempts: 1 });
+    expect((await Run.findById(runId).lean()).status).toBe('failed');
+  });
+});
+
+describe('job handler: Send Email with the real email service on the JSON transport', () => {
+  const notifyChain = {
+    nodes: [
+      { id: 'start', type: 'manual' },
+      { id: 'notify', type: 'sendEmail', config: { to: 'ops@example.com', subject: 'Order received' } },
+      { id: 'after', type: 'transform', config: { set: { done: true } } },
+    ],
+    edges: [
+      { source: 'start', target: 'notify' },
+      { source: 'notify', target: 'after' },
+    ],
+  };
+
+  function countingEmail() {
+    const real = createEmailService({ from: 'me@example.com', transport: { jsonTransport: true } });
+    const send = vi.fn((args) => real.send(args));
+    return { send };
+  }
+
+  it('sends one email and saves { to, subject, messageId } as the output', async () => {
+    const queue = fakeQueue();
+    const email = countingEmail();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: { email } });
+    const runId = await setupQueuedRun(notifyChain, { orderId: 'A1' }, queue);
+
+    await drain(handle, queue);
+
+    expect(email.send).toHaveBeenCalledTimes(1);
+    expect(email.send.mock.calls[0][0]).toMatchObject({
+      to: 'ops@example.com',
+      subject: 'Order received',
+      text: '{\n  "orderId": "A1"\n}',
+      idempotencyKey: `${runId}:notify`,
+    });
+    const nodes = await nodesOf(runId);
+    expect(nodes.notify).toMatchObject({
+      state: 'success',
+      output: { to: 'ops@example.com', subject: 'Order received', messageId: expect.stringMatching(/^<.+>$/) },
+    });
+    expect(nodes.after.state).toBe('success');
+    expect((await Run.findById(runId).lean()).status).toBe('success');
+  });
+
+  it('a redelivery after the send but before success was saved sends again with the same key (at-least-once)', async () => {
+    const queue = fakeQueue();
+    const email = countingEmail();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: { email } });
+    const runId = await setupQueuedRun(notifyChain, { orderId: 'A1' }, queue);
+    await handle(queue.waiting.shift());
+    const notifyJob = queue.waiting.shift();
+
+    await handle(notifyJob);
+    await NodeRun.updateOne(
+      { runId, nodeId: 'notify' },
+      { $set: { state: 'running', output: null, finishedAt: null } },
+    );
+    await handle(notifyJob);
+
+    expect(email.send).toHaveBeenCalledTimes(2);
+    expect(email.send.mock.calls[0][0].idempotencyKey).toBe(`${runId}:notify`);
+    expect(email.send.mock.calls[1][0].idempotencyKey).toBe(`${runId}:notify`);
+    expect((await nodesOf(runId)).notify.state).toBe('success');
+  });
+
+  it('with no email service the node fails on attempt 1 of 4 with one DLQ entry, and its child is skipped', async () => {
+    const queue = fakeQueue();
+    const deadLetters = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters });
+    const runId = await setupQueuedRun(notifyChain, { orderId: 'A1' }, queue);
+
+    await drain(handle, queue);
+
+    const notifyJob = queue.all.find((job) => job.data.nodeId === 'notify');
+    expect(notifyJob.opts.attempts).toBe(4);
+    const noService = { name: 'PermanentNodeError', message: 'Send Email: no email service configured' };
+    const nodes = await nodesOf(runId);
+    expect(nodes.notify).toMatchObject({ state: 'failed', attempts: 1, error: noService });
+    expect(nodes.after.state).toBe('skipped');
+    expect(deadLetters.all).toHaveLength(1);
+    expect(deadLetters.all[0].data).toMatchObject({ nodeId: 'notify', nodeType: 'sendEmail', error: noService, attempts: 1 });
+    expect((await Run.findById(runId).lean()).status).toBe('failed');
   });
 });
 
