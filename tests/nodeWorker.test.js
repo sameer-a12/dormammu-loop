@@ -9,7 +9,10 @@ import { createWorkflow } from '../server/services/workflowService.js';
 import { startRun } from '../server/services/runService.js';
 import { executors } from '../shared/executors/index.js';
 import { triggers } from '../shared/triggers/index.js';
-import { createJobHandler } from '../worker/nodeWorker.js';
+import { createJobHandler, NODE_TIMEOUT_MS } from '../worker/nodeWorker.js';
+import { PermanentNodeError } from '../shared/nodeErrors.js';
+import { Record } from '../server/models/record.js';
+import { createRecordService } from '../server/services/recordService.js';
 import { useMemoryMongo } from './helpers/memoryMongo.js';
 
 useMemoryMongo();
@@ -537,6 +540,197 @@ describe('job handler: retries', () => {
     await handle(withoutOpts);
 
     expect((await nodesOf(runId)).flaky).toMatchObject({ state: 'failed', attempts: 1 });
+  });
+});
+
+describe('job handler: node timeout and non-retryable errors', () => {
+  const hangingFlaky = { ...executors, flaky: { ...executors.flaky, execute: () => new Promise(() => {}) } };
+  const timeoutError = { name: 'NodeTimeoutError', message: 'node timed out after 50 ms' };
+
+  it('the node timeout is 60000 ms', () => {
+    expect(NODE_TIMEOUT_MS).toBe(60000);
+  });
+
+  it('a timeout with attempts left keeps the node running, saves it as lastError and throws for a retry', async () => {
+    const queue = fakeQueue();
+    const deadLetters = fakeQueue();
+    const handle = createJobHandler({
+      queue,
+      deadLetters,
+      registry: hangingFlaky,
+      services: noSleep(),
+      nodeTimeoutMs: 50,
+    });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 99 }), null, queue);
+    await handle(queue.waiting.shift());
+    const flakyJob = queue.waiting.shift();
+    expect(flakyJob.opts.attempts).toBe(4);
+
+    const err = await handle(flakyJob).catch((e) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(UnrecoverableError);
+    expect(err).toMatchObject(timeoutError);
+    expect((await nodesOf(runId)).flaky).toMatchObject({
+      state: 'running',
+      attempts: 1,
+      error: null,
+      lastError: timeoutError,
+      finishedAt: null,
+    });
+    expect(deadLetters.all).toHaveLength(0);
+    expect((await Run.findById(runId).lean()).status).toBe('running');
+  });
+
+  it('a timeout on the last attempt saves failed with the timeout error, adds a DLQ entry and the DAG continues', async () => {
+    const queue = fakeQueue();
+    const deadLetters = fakeQueue();
+    const handle = createJobHandler({
+      queue,
+      deadLetters,
+      registry: hangingFlaky,
+      services: noSleep(),
+      nodeTimeoutMs: 50,
+    });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 99 }), null, queue);
+    await handle(queue.waiting.shift());
+    const flakyJob = queue.waiting.shift();
+
+    await handle(attemptOf(flakyJob, 3));
+
+    const nodes = await nodesOf(runId);
+    expect(nodes.flaky).toMatchObject({ state: 'failed', attempts: 4, error: timeoutError });
+    expect(nodes.after.state).toBe('skipped');
+    expect(deadLetters.all).toHaveLength(1);
+    expect(deadLetters.all[0].data).toMatchObject({ nodeId: 'flaky', error: timeoutError, attempts: 4 });
+    expect((await Run.findById(runId).lean()).status).toBe('failed');
+  });
+
+  it('a PermanentNodeError fails the node at once on attempt 1 of 4, with a DLQ entry', async () => {
+    const queue = fakeQueue();
+    const deadLetters = fakeQueue();
+    const registry = {
+      ...executors,
+      flaky: {
+        ...executors.flaky,
+        execute() {
+          throw new PermanentNodeError('HTTP 404');
+        },
+      },
+    };
+    const handle = createJobHandler({ queue, deadLetters, registry, services: noSleep() });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 99 }), null, queue);
+    await handle(queue.waiting.shift());
+    const flakyJob = queue.waiting.shift();
+    expect(flakyJob.opts.attempts).toBe(4);
+
+    await handle(flakyJob);
+
+    const permanent = { name: 'PermanentNodeError', message: 'HTTP 404' };
+    const nodes = await nodesOf(runId);
+    expect(nodes.flaky).toMatchObject({ state: 'failed', attempts: 1, error: permanent });
+    expect(nodes.after.state).toBe('skipped');
+    expect(deadLetters.all).toHaveLength(1);
+    expect(deadLetters.all[0].data).toMatchObject({ nodeId: 'flaky', error: permanent, attempts: 1 });
+    expect((await Run.findById(runId).lean()).status).toBe('failed');
+  });
+
+  it('a Delay of 120000 ms is a delayed job, so the worker path finishes it at once, without a timeout', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), nodeTimeoutMs: 50 });
+    const workflow = {
+      nodes: [
+        { id: 'start', type: 'manual' },
+        { id: 'wait', type: 'delay', config: { ms: 120000 } },
+        { id: 'after', type: 'transform', config: { set: { done: true } } },
+      ],
+      edges: [
+        { source: 'start', target: 'wait' },
+        { source: 'wait', target: 'after' },
+      ],
+    };
+    const runId = await setupQueuedRun(workflow, { orderId: 'A1' }, queue);
+
+    await drain(handle, queue);
+
+    const waitJob = queue.all.find((job) => job.data.nodeId === 'wait');
+    expect(waitJob.opts.delay).toBe(120000);
+    const nodes = await nodesOf(runId);
+    expect(nodes.wait).toMatchObject({ state: 'success', attempts: 1, error: null, lastError: null });
+    expect(nodes.after.state).toBe('success');
+    expect((await Run.findById(runId).lean()).status).toBe('success');
+  });
+});
+
+describe('job handler: Database Write with the real record service', () => {
+  const saveChain = {
+    nodes: [
+      { id: 'start', type: 'manual' },
+      { id: 'save', type: 'databaseWrite', config: { table: 'orders', mapping: { orderId: 'orderId' } } },
+      { id: 'after', type: 'transform', config: { mapping: { orderId: 'orderId' }, set: { saved: true } } },
+    ],
+    edges: [
+      { source: 'start', target: 'save' },
+      { source: 'save', target: 'after' },
+    ],
+  };
+
+  function countingDb() {
+    const real = createRecordService();
+    const writeRecord = vi.fn((args) => real.writeRecord(args));
+    return { writeRecord };
+  }
+
+  it('writes one row and passes its input on to the next node', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: { db: countingDb() } });
+    const runId = await setupQueuedRun(saveChain, { orderId: 'A1', note: 'x' }, queue);
+
+    await drain(handle, queue);
+
+    const rows = await Record.find({ runId }).lean();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ nodeId: 'save', table: 'orders', data: { orderId: 'A1' } });
+    const nodes = await nodesOf(runId);
+    expect(nodes.save).toMatchObject({ state: 'success', output: { orderId: 'A1', note: 'x' } });
+    expect(nodes.after.output).toEqual({ orderId: 'A1', saved: true });
+    expect((await Run.findById(runId).lean()).status).toBe('success');
+  });
+
+  it('a redelivery after the write but before success was saved writes again with the same key: still one row', async () => {
+    const queue = fakeQueue();
+    const db = countingDb();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: { db } });
+    const runId = await setupQueuedRun(saveChain, { orderId: 'A1' }, queue);
+    await handle(queue.waiting.shift());
+    const saveJob = queue.waiting.shift();
+
+    await handle(saveJob);
+    await NodeRun.updateOne(
+      { runId, nodeId: 'save' },
+      { $set: { state: 'running', output: null, finishedAt: null } },
+    );
+    await handle(saveJob);
+
+    expect(db.writeRecord).toHaveBeenCalledTimes(2);
+    expect(db.writeRecord.mock.calls[0][0]).toEqual(db.writeRecord.mock.calls[1][0]);
+    expect(await Record.countDocuments({ runId })).toBe(1);
+    expect((await nodesOf(runId)).save.state).toBe('success');
+  });
+
+  it('a final node is not executed again on redelivery, so nothing is written twice', async () => {
+    const queue = fakeQueue();
+    const db = countingDb();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: { db } });
+    const runId = await setupQueuedRun(saveChain, { orderId: 'A1' }, queue);
+    await handle(queue.waiting.shift());
+    const saveJob = queue.waiting.shift();
+
+    await handle(saveJob);
+    await handle(saveJob);
+
+    expect(db.writeRecord).toHaveBeenCalledTimes(1);
+    expect(await Record.countDocuments({ runId })).toBe(1);
   });
 });
 

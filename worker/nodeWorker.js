@@ -18,6 +18,7 @@ import { NodeState, isFinal } from '../shared/nodeStates.js';
 import { triggers as defaultTriggers } from '../shared/triggers/index.js';
 import { executors as defaultExecutors } from '../shared/executors/index.js';
 import { createRecovery, startRecoveryLoop, RECOVERY_INTERVAL_MS } from './recovery.js';
+import { createRecordService } from '../server/services/recordService.js';
 
 const silentLogger = Object.freeze({ info() {}, warn() {}, error() {} });
 const alreadyWaited = async () => {};
@@ -306,7 +307,7 @@ export async function startWorker({
     host: redisHost,
     port: redisPort,
     concurrency: workerConcurrency,
-    services,
+    services: { db: createRecordService(), ...services },
   });
 
   const logger = services?.logger;
