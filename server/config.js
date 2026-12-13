@@ -1,3 +1,4 @@
+import { isEmailAddress } from '../shared/emailAddress.js';
 
 export class ConfigError extends Error {
   constructor(problems) {
@@ -13,6 +14,9 @@ const DEFAULT_REDIS_PORT = 6379;
 const DEFAULT_WORKER_CONCURRENCY = 5;
 const MAX_WORKER_CONCURRENCY = 100;
 const URI_SCHEMES = ['mongodb://', 'mongodb+srv://'];
+const DEFAULT_SMTP_HOST = 'smtp-relay.brevo.com';
+const DEFAULT_SMTP_PORT = 587;
+const SMTP_REQUIRED = ['SMTP_USER', 'SMTP_PASS', 'EMAIL_FROM'];
 
 function readWholeNumber(env, name, fallback, min, max, problems) {
   const raw = env[name]?.trim();
@@ -22,6 +26,34 @@ function readWholeNumber(env, name, fallback, min, max, problems) {
     problems.push(`${name} must be a whole number from ${min} to ${max}`);
   }
   return value;
+}
+
+function readBoolean(env, name, problems) {
+  const raw = env[name]?.trim().toLowerCase();
+  if (!raw) return false;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  problems.push(`${name} must be "true" or "false"`);
+  return false;
+}
+
+function readSmtp(env, problems) {
+  const port = readWholeNumber(env, 'SMTP_PORT', DEFAULT_SMTP_PORT, 1, 65535, problems);
+  const values = Object.fromEntries(SMTP_REQUIRED.map((name) => [name, env[name]?.trim() ?? '']));
+  const missing = SMTP_REQUIRED.filter((name) => values[name] === '');
+  if (missing.length === SMTP_REQUIRED.length) return null;
+  if (missing.length > 0) {
+    problems.push(`SMTP is partly configured, missing: ${missing.join(', ')}`);
+    return null;
+  }
+  if (!isEmailAddress(values.EMAIL_FROM)) problems.push('EMAIL_FROM must be one plain email address');
+  return Object.freeze({
+    host: env.SMTP_HOST?.trim() || DEFAULT_SMTP_HOST,
+    port,
+    user: values.SMTP_USER,
+    pass: values.SMTP_PASS,
+    from: values.EMAIL_FROM,
+  });
 }
 
 export function loadConfig(env = process.env) {
@@ -47,6 +79,9 @@ export function loadConfig(env = process.env) {
     problems,
   );
 
+  const allowLocalHttp = readBoolean(env, 'ALLOW_LOCAL_HTTP', problems);
+  const smtp = readSmtp(env, problems);
+
   if (problems.length > 0) throw new ConfigError(problems);
-  return Object.freeze({ port, mongodbUri, redisHost, redisPort, workerConcurrency });
+  return Object.freeze({ port, mongodbUri, redisHost, redisPort, workerConcurrency, allowLocalHttp, smtp });
 }

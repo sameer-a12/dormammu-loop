@@ -21,6 +21,8 @@ describe('loadConfig', () => {
       redisHost: '127.0.0.1',
       redisPort: 6379,
       workerConcurrency: 5,
+      allowLocalHttp: false,
+      smtp: null,
     });
   });
 
@@ -113,5 +115,95 @@ describe('loadConfig: Redis and worker settings', () => {
       'REDIS_PORT must be a whole number from 1 to 65535',
       'WORKER_CONCURRENCY must be a whole number from 1 to 100',
     ]);
+  });
+});
+
+describe('loadConfig: ALLOW_LOCAL_HTTP', () => {
+  it('is false when missing or empty', () => {
+    expect(loadConfig({ MONGODB_URI: URI }).allowLocalHttp).toBe(false);
+    expect(loadConfig({ MONGODB_URI: URI, ALLOW_LOCAL_HTTP: '  ' }).allowLocalHttp).toBe(false);
+  });
+
+  it.each([
+    ['true', true],
+    ['TRUE', true],
+    [' True ', true],
+    ['false', false],
+    ['FALSE', false],
+  ])('reads "%s" as %s', (value, expected) => {
+    expect(loadConfig({ MONGODB_URI: URI, ALLOW_LOCAL_HTTP: value }).allowLocalHttp).toBe(expected);
+  });
+
+  it.each(['yes', '1', 'on', 'truee'])('rejects "%s" instead of treating it as false', (value) => {
+    expect(problemsOf({ MONGODB_URI: URI, ALLOW_LOCAL_HTTP: value })).toEqual([
+      'ALLOW_LOCAL_HTTP must be "true" or "false"',
+    ]);
+  });
+});
+
+describe('loadConfig: SMTP', () => {
+  const SMTP = { SMTP_USER: 'login@smtp-brevo.com', SMTP_PASS: 'xsmtpsib-Secret123', EMAIL_FROM: 'me@example.com' };
+
+  it('is null when SMTP_USER, SMTP_PASS and EMAIL_FROM are all missing or empty', () => {
+    expect(loadConfig({ MONGODB_URI: URI }).smtp).toBeNull();
+    expect(loadConfig({ MONGODB_URI: URI, SMTP_USER: '', SMTP_PASS: ' ', EMAIL_FROM: '' }).smtp).toBeNull();
+    expect(loadConfig({ MONGODB_URI: URI, SMTP_HOST: 'smtp.example.com', SMTP_PORT: '2525' }).smtp).toBeNull();
+  });
+
+  it('with all three set, uses the Brevo host and port 587 by default', () => {
+    expect(loadConfig({ MONGODB_URI: URI, ...SMTP }).smtp).toEqual({
+      host: 'smtp-relay.brevo.com',
+      port: 587,
+      user: 'login@smtp-brevo.com',
+      pass: 'xsmtpsib-Secret123',
+      from: 'me@example.com',
+    });
+  });
+
+  it('reads SMTP_HOST and SMTP_PORT, and trims every value', () => {
+    const smtp = loadConfig({
+      MONGODB_URI: URI,
+      SMTP_HOST: ' smtp.example.com ',
+      SMTP_PORT: ' 465 ',
+      SMTP_USER: ' user ',
+      SMTP_PASS: ' pass ',
+      EMAIL_FROM: ' me@example.com ',
+    }).smtp;
+    expect(smtp).toEqual({ host: 'smtp.example.com', port: 465, user: 'user', pass: 'pass', from: 'me@example.com' });
+    expect(Object.isFrozen(smtp)).toBe(true);
+  });
+
+  it('partly configured is a config error that names the missing variables', () => {
+    expect(problemsOf({ MONGODB_URI: URI, SMTP_USER: 'u' })).toEqual([
+      'SMTP is partly configured, missing: SMTP_PASS, EMAIL_FROM',
+    ]);
+    expect(problemsOf({ MONGODB_URI: URI, SMTP_USER: 'u', SMTP_PASS: 'p', EMAIL_FROM: '  ' })).toEqual([
+      'SMTP is partly configured, missing: EMAIL_FROM',
+    ]);
+  });
+
+  it('never shows the password or user in a config error', () => {
+    let message;
+    try {
+      loadConfig({ MONGODB_URI: URI, SMTP_USER: 'secret-login', SMTP_PASS: 'xsmtpsib-Secret123' });
+    } catch (err) {
+      message = err.message;
+    }
+    expect(message).toContain('SMTP is partly configured, missing: EMAIL_FROM');
+    expect(message).not.toContain('xsmtpsib-Secret123');
+    expect(message).not.toContain('secret-login');
+  });
+
+  it.each(['me', 'Me <me@example.com>', '<verified-sender@example.com>', 'a@b.c, d@e.f'])(
+    'rejects EMAIL_FROM "%s"',
+    (from) => {
+      expect(problemsOf({ MONGODB_URI: URI, ...SMTP, EMAIL_FROM: from })).toEqual([
+        'EMAIL_FROM must be one plain email address',
+      ]);
+    },
+  );
+
+  it.each(['0', '65536', 'abc', '58.7'])('rejects SMTP_PORT "%s", even when SMTP is not configured', (port) => {
+    expect(problemsOf({ MONGODB_URI: URI, SMTP_PORT: port })).toEqual(['SMTP_PORT must be a whole number from 1 to 65535']);
   });
 });
