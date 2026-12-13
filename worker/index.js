@@ -25,6 +25,9 @@ async function main() {
   console.log(`Connected to Redis at ${config.redisHost}:${config.redisPort}`);
   console.log(`Worker ready (concurrency ${config.workerConcurrency})`);
   console.log('Recovery runs at start and every 60 s');
+  if (config.smtp) console.log(`Email via ${config.smtp.host}:${config.smtp.port}`);
+  else console.warn('SMTP not configured (SMTP_USER, SMTP_PASS, EMAIL_FROM): Send Email nodes will fail');
+  if (config.allowLocalHttp) console.log('Local HTTP allowed (ALLOW_LOCAL_HTTP=true): loopback only, for demos');
 
   async function shutdown() {
     console.log('Shutting down, waiting for jobs in progress...');

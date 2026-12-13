@@ -1,5 +1,4 @@
-import { describe, it, expect, vi, afterEach, beforeAll, afterAll } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import mongoose from 'mongoose';
 import { UnrecoverableError } from 'bullmq';
 import { Run } from '../server/models/run.js';
@@ -15,16 +14,17 @@ import { Record } from '../server/models/record.js';
 import { createRecordService } from '../server/services/recordService.js';
 import { createHttpClient } from '../server/services/httpClient.js';
 import { createEmailService } from '../server/services/emailService.js';
-import { startMockApi } from './mock/mockApi.js';
+import { testServices, loadFixture, useMockApi } from './helpers/fixtures.js';
 import { useMemoryMongo } from './helpers/memoryMongo.js';
 
 useMemoryMongo();
+const mock = useMockApi();
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
+const fixture = (name) => loadFixture(name, { mockUrl: mock.url });
 const newId = () => new mongoose.Types.ObjectId();
 const noSleep = () => ({ sleep: vi.fn(async () => {}) });
 
@@ -133,10 +133,11 @@ const skipChain = {
 };
 
 describe('job handler: demo workflows', () => {
-  it('fixture 4, temperature 40: the true branch runs, the false branch is skipped, run success', async () => {
+  it('fixture 4, Delhi (40): the true branch sends one email, the false branch is skipped, run success', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
-    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi', temperature: 40 }, queue);
+    const services = { ...noSleep(), ...testServices() };
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services });
+    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi' }, queue);
 
     await drain(handle, queue);
 
@@ -149,7 +150,14 @@ describe('job handler: demo workflows', () => {
     });
     const nodes = await nodesOf(runId);
     expect(nodes.isHot.branch).toBe('true');
-    expect(nodes.alert.output).toEqual({ city: 'Delhi', temperature: 40, subject: 'Heat alert' });
+    expect(nodes.weather.output).toEqual({ status: 200, body: { city: 'Delhi', temperature: 40, unit: 'C' } });
+    expect(nodes.alert.output).toEqual({
+      to: 'ops@example.com',
+      subject: 'Heat alert',
+      messageId: expect.stringMatching(/^<.+>$/),
+    });
+    expect(services.email.sends).toHaveLength(1);
+    expect(services.email.sends[0].idempotencyKey).toBe(`${runId}:alert`);
     expect(nodes.normalLog.queuedAt).toBeNull();
     expect(jobIdsFor(queue, 'normalLog')).toEqual([]);
 
@@ -158,21 +166,24 @@ describe('job handler: demo workflows', () => {
     expect(run.finishedAt).toBeInstanceOf(Date);
   });
 
-  it('fixture 4, temperature 20: the false branch runs, the true branch is skipped', async () => {
+  it('fixture 4, Oslo (5): the false branch runs, the true branch is skipped, no email', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
-    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Oslo', temperature: 20 }, queue);
+    const services = { ...noSleep(), ...testServices() };
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services });
+    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Oslo' }, queue);
 
     await drain(handle, queue);
 
     expect(await statesOf(runId)).toMatchObject({ isHot: 'success', alert: 'skipped', normalLog: 'success' });
-    expect((await nodesOf(runId)).normalLog.output).toEqual({ city: 'Oslo', status: 'normal' });
+    expect((await nodesOf(runId)).normalLog.output).toEqual({ city: 'Oslo', temperature: 5, status: 'normal' });
+    expect(services.email.sends).toEqual([]);
     expect((await Run.findById(runId).lean()).status).toBe('success');
   });
 
-  it('fixture 5: flaky fails, the independent branch succeeds, merge lists the failure, run failed', async () => {
+  it('fixture 5: flaky fails, the independent branch succeeds, merge lists the failure, one email, run failed', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
+    const services = { ...noSleep(), ...testServices() };
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services });
     const runId = await setupQueuedRun(fixture('workflow-5-failure-isolation.json'), { orderId: 'A1' }, queue);
 
     await drain(handle, queue);
@@ -191,13 +202,19 @@ describe('job handler: demo workflows', () => {
       failed: ['flaky'],
       skipped: [],
     });
-    expect(nodes.notify.output).toEqual({ orderId: 'A1', failedSteps: ['flaky'], subject: 'Partial results' });
+    expect(nodes.notify.output).toEqual({
+      to: 'ops@example.com',
+      subject: 'Partial results',
+      messageId: expect.stringMatching(/^<.+>$/),
+    });
+    expect(services.email.sends).toHaveLength(1);
+    expect(JSON.parse(services.email.sends[0].text)).toEqual(nodes.merge.output);
     expect((await Run.findById(runId).lean()).status).toBe('failed');
   });
 
-  it('fixture 1 with a fake sleep: all five nodes succeed in order and sleep gets 2000 ms', async () => {
+  it('fixture 1 with a fake sleep: all five nodes succeed in order, one row and one email', async () => {
     const queue = fakeQueue();
-    const services = noSleep();
+    const services = { ...noSleep(), ...testServices() };
     const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services });
     const input = { orderId: 'A1', customer: { email: 'a@example.com' }, amount: 10 };
     const runId = await setupQueuedRun(fixture('workflow-1-linear-basics.json'), input, queue);
@@ -208,13 +225,29 @@ describe('job handler: demo workflows', () => {
     expect(services.sleep).toHaveBeenCalledTimes(1);
     expect(services.sleep).toHaveBeenCalledWith(2000);
     expect(queue.all.map((job) => job.data.nodeId)).toEqual(['start', 'shape', 'wait', 'saveOrder', 'notify']);
-    expect((await nodesOf(runId)).notify.output).toEqual({ to: 'a@example.com', orderId: 'A1', subject: 'Order received' });
+    const order = { orderId: 'A1', email: 'a@example.com', amount: 10 };
+    const rows = await Record.find({ runId }).lean();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ nodeId: 'saveOrder', table: 'orders', data: order });
+    expect(services.email.sends).toEqual([
+      {
+        to: 'a@example.com',
+        subject: 'Order received',
+        text: JSON.stringify(order, null, 2),
+        idempotencyKey: `${runId}:notify`,
+      },
+    ]);
+    expect((await nodesOf(runId)).notify.output).toEqual({
+      to: 'a@example.com',
+      subject: 'Order received',
+      messageId: expect.stringMatching(/^<.+>$/),
+    });
     expect((await Run.findById(runId).lean()).status).toBe('success');
   });
 
   it("fixture 1: only the Delay node's job gets a delay, its ms", async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: { ...noSleep(), ...testServices() } });
     const input = { orderId: 'A1', customer: { email: 'a@example.com' }, amount: 10 };
     await setupQueuedRun(fixture('workflow-1-linear-basics.json'), input, queue);
 
@@ -253,9 +286,11 @@ describe('job handler: safe to run twice', () => {
     const queue = fakeQueue();
     const deadLetters = fakeQueue();
     const counting = countingSetup();
-    const handle = createJobHandler({ queue, deadLetters, registry: counting.registry, triggers: counting.triggers, services: noSleep() });
+    const services = { ...noSleep(), ...testServices() };
+    const handle = createJobHandler({ queue, deadLetters, registry: counting.registry, triggers: counting.triggers, services });
     const runId = await setupQueuedRun(fixture('workflow-5-failure-isolation.json'), { orderId: 'A1' }, queue);
     await drain(handle, queue);
+    expect(services.email.sends).toHaveLength(1);
 
     const callsBefore = [...counting.calls];
     const jobsBefore = queue.all.length;
@@ -270,6 +305,7 @@ describe('job handler: safe to run twice', () => {
     expect(queue.all).toHaveLength(jobsBefore);
     expect(queue.waiting).toHaveLength(0);
     expect(deadLetters.all).toHaveLength(1);
+    expect(services.email.sends).toHaveLength(1);
     const nodesAfter = await nodesOf(runId);
     for (const id of Object.keys(nodesBefore)) {
       expect(nodesAfter[id].finishedAt).toEqual(nodesBefore[id].finishedAt);
@@ -302,7 +338,13 @@ describe('job handler: safe to run twice', () => {
   it('two Merge parents finishing at the same time queue the merge exactly once', async () => {
     const queue = fakeQueue();
     const counting = countingSetup();
-    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), registry: counting.registry, triggers: counting.triggers, services: noSleep() });
+    const handle = createJobHandler({
+      queue,
+      deadLetters: fakeQueue(),
+      registry: counting.registry,
+      triggers: counting.triggers,
+      services: { ...noSleep(), ...testServices() },
+    });
     const runId = await setupQueuedRun(fixture('workflow-5-failure-isolation.json'), { orderId: 'A1' }, queue);
     await handle(queue.waiting.shift());
     expect(queue.waiting.map((job) => job.data.nodeId).sort()).toEqual(['clean', 'flaky']);
@@ -318,8 +360,8 @@ describe('job handler: safe to run twice', () => {
 
   it('a node left running by a crashed worker is executed again and the run finishes', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
-    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi', temperature: 40 }, queue);
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: { ...noSleep(), ...testServices() } });
+    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi' }, queue);
     const crashedAt = new Date(Date.now() - 60_000);
     await NodeRun.updateOne({ runId, nodeId: 'start' }, { $set: { state: 'running', startedAt: crashedAt } });
 
@@ -335,8 +377,8 @@ describe('job handler: safe to run twice', () => {
 describe('job handler: failures and healing', () => {
   it('a database error makes the handler throw and the run stays running', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
-    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi', temperature: 40 }, queue);
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: { ...noSleep(), ...testServices() } });
+    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi' }, queue);
     vi.spyOn(NodeRun, 'updateOne').mockRejectedValueOnce(new Error('db down'));
 
     const err = await handle(queue.waiting.shift()).catch((e) => e);
@@ -349,10 +391,11 @@ describe('job handler: failures and healing', () => {
 
   it('stopped right after a claim: the same job handled again adds the lost job and the run finishes', async () => {
     const queue = fakeQueue();
-    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
+    const services = { ...noSleep(), ...testServices() };
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services });
     const broken = brokenQueue();
-    const brokenHandle = createJobHandler({ queue: broken, deadLetters: fakeQueue(), services: noSleep() });
-    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi', temperature: 40 }, queue);
+    const brokenHandle = createJobHandler({ queue: broken, deadLetters: fakeQueue(), services });
+    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi' }, queue);
     const startJob = queue.waiting[0];
 
     await expect(brokenHandle(startJob)).rejects.toThrow('Redis is down');
@@ -738,16 +781,6 @@ describe('job handler: Database Write with the real record service', () => {
 });
 
 describe('job handler: HTTP Request with the real client and the mock API', () => {
-  let mock;
-
-  beforeAll(async () => {
-    mock = await startMockApi({ port: 0 });
-  });
-
-  afterAll(async () => {
-    await mock?.close();
-  });
-
   const weatherBranch = () => ({
     nodes: [
       { id: 'start', type: 'manual' },
@@ -938,7 +971,7 @@ describe('job handler: dead-letter queue', () => {
   it('a final failure adds exactly one entry with the agreed data (fixture 5, retries 0)', async () => {
     const queue = fakeQueue();
     const deadLetters = fakeQueue();
-    const handle = createJobHandler({ queue, deadLetters, services: noSleep() });
+    const handle = createJobHandler({ queue, deadLetters, services: { ...noSleep(), ...testServices() } });
     const runId = await setupQueuedRun(fixture('workflow-5-failure-isolation.json'), { orderId: 'A1' }, queue);
 
     await drain(handle, queue);
@@ -961,8 +994,8 @@ describe('job handler: dead-letter queue', () => {
   it('success and skipped nodes add no entry (fixture 4)', async () => {
     const queue = fakeQueue();
     const deadLetters = fakeQueue();
-    const handle = createJobHandler({ queue, deadLetters, services: noSleep() });
-    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi', temperature: 40 }, queue);
+    const handle = createJobHandler({ queue, deadLetters, services: { ...noSleep(), ...testServices() } });
+    const runId = await setupQueuedRun(fixture('workflow-4-branching.json'), { city: 'Delhi' }, queue);
 
     await drain(handle, queue);
 
