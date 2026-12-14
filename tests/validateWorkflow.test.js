@@ -26,6 +26,32 @@ describe('validateWorkflow: valid workflows', () => {
   });
 });
 
+describe('validateWorkflow: the M9 cron demo files', () => {
+  const loadDemo = (fileName) =>
+    JSON.parse(readFileSync(new URL(`./demo/${fileName}`, import.meta.url), 'utf8'));
+  const cron = loadDemo('cronDemo.json');
+  const stopped = loadDemo('cronDemoStopped.json');
+
+  it('accepts both demo files', () => {
+    expect(validateWorkflow(cron)).toEqual([]);
+    expect(validateWorkflow(stopped)).toEqual([]);
+  });
+
+  it('runs every minute without email and stops with a manual trigger', () => {
+    const trigger = cron.nodes.find((n) => n.id === 'tick');
+    expect(trigger.type).toBe('cron');
+    expect(trigger.config.pattern).toBe('* * * * *');
+    expect(cron.nodes.map((n) => n.type)).not.toContain('sendEmail');
+    expect(stopped.nodes.find((n) => n.id === 'tick').type).toBe('manual');
+  });
+
+  it('differs only in the trigger, so the PUT changes nothing else', () => {
+    expect(stopped.name).toBe(cron.name);
+    expect(stopped.edges).toEqual(cron.edges);
+    expect(stopped.nodes.filter((n) => n.id !== 'tick')).toEqual(cron.nodes.filter((n) => n.id !== 'tick'));
+  });
+});
+
 describe('validateWorkflow: returns the full list of problems', () => {
   it('reports a cycle, an unknown type and bad configs together', () => {
     const graph = {
