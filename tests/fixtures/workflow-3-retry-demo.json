@@ -11,12 +11,9 @@
     },
     {
       "id": "notify",
-      "type": "transform",
-      "description": "Stand-in for Send Email (real node in Milestone 8).",
-      "config": {
-        "mapping": { "to": "email", "orderId": "orderId" },
-        "set": { "subject": "Order processed after retries" }
-      }
+      "type": "sendEmail",
+      "description": "Emails the customer once Flaky has succeeded.",
+      "config": { "toPath": "email", "subject": "Order processed after retries" }
     }
   ],
   "edges": [

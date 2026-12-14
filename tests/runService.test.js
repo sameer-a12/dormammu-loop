@@ -1,5 +1,4 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { readFileSync } from 'node:fs';
 import mongoose from 'mongoose';
 import { Workflow } from '../server/models/workflow.js';
 import { Run } from '../server/models/run.js';
@@ -13,16 +12,23 @@ import { topologicalSort } from '../shared/topologicalSort.js';
 import { useMemoryMongo } from './helpers/memoryMongo.js';
 import { useRedis } from './helpers/redis.js';
 import { useTestWorker, waitForRun } from './helpers/runs.js';
+import { testServices, loadFixture, useMockApi } from './helpers/fixtures.js';
+import { Record } from '../server/models/record.js';
 
 useMemoryMongo();
+const mock = useMockApi();
 const redis = useRedis();
-const worker = useTestWorker(redis);
+const services = testServices();
+const worker = useTestWorker(redis, { services });
+
+const sendsFor = (runId, nodeId) =>
+  services.email.sends.filter((send) => send.idempotencyKey === `${runId}:${nodeId}`);
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
+const fixture = (name) => loadFixture(name, { mockUrl: mock.url });
 const idleQueue = () => ({ add: vi.fn() });
 const brokenQueue = (message = 'Redis is down') => ({ add: vi.fn().mockRejectedValue(new Error(message)) });
 
@@ -63,8 +69,8 @@ function expectFinished({ stored, nodeRuns }, nodeCount) {
 describe('startRun: finished runs in MongoDB', () => {
   it('returns the new run right away with status "running", with the trigger claimed and queued', async () => {
     const id = await saveFixture('workflow-4-branching.json');
-    const { run } = await startRun(id, { city: 'Pune', temperature: 40 }, { queue: worker.queue });
-    expect(run).toMatchObject({ status: 'running', input: { city: 'Pune', temperature: 40 }, finishedAt: null });
+    const { run } = await startRun(id, { city: 'Delhi' }, { queue: worker.queue });
+    expect(run).toMatchObject({ status: 'running', input: { city: 'Delhi' }, finishedAt: null });
     expect(String(run.workflowId)).toBe(id);
     expect(run.snapshot.nodes).toHaveLength(5);
 
@@ -88,11 +94,11 @@ describe('startRun: finished runs in MongoDB', () => {
   });
 
   it.each([
-    { temperature: 40, ran: 'alert', skipped: 'normalLog', branch: 'true' },
-    { temperature: 20, ran: 'normalLog', skipped: 'alert', branch: 'false' },
-  ])('workflow 4 at $temperature: "$skipped" is skipped, run is success', async ({ temperature, ran, skipped, branch }) => {
+    { city: 'Delhi', ran: 'alert', skipped: 'normalLog', branch: 'true' },
+    { city: 'Oslo', ran: 'normalLog', skipped: 'alert', branch: 'false' },
+  ])('workflow 4 for $city: "$skipped" is skipped, run is success', async ({ city, ran, skipped, branch }) => {
     const id = await saveFixture('workflow-4-branching.json');
-    const result = await runToEnd(id, { city: 'Pune', temperature });
+    const result = await runToEnd(id, { city });
 
     expect(result.stored).toMatchObject({ status: 'success', error: null });
     expectFinished(result, 5);
@@ -115,18 +121,29 @@ describe('startRun: finished runs in MongoDB', () => {
       failed: ['flaky'],
       skipped: [],
     });
+    expect(result.byId.notify.state).toBe('success');
+    const sends = sendsFor(result.run._id, 'notify');
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatchObject({ to: 'ops@example.com', subject: 'Partial results' });
   });
 
-  it('workflow 1 (with its Delay shortened to 1 ms): every node succeeds', async () => {
+  it('workflow 1 (with its Delay shortened to 1 ms): every node succeeds, one DB row, one email', async () => {
     const id = await saveFixture('workflow-1-linear-basics.json', shortDelays);
     const result = await runToEnd(id, { orderId: 'A-100', customer: { email: 'asha@example.com' }, amount: 499 });
 
     expect(result.stored.status).toBe('success');
     expectFinished(result, 5);
     expect(result.nodeRuns.every((n) => n.state === 'success')).toBe(true);
+    const order = { orderId: 'A-100', email: 'asha@example.com', amount: 499 };
+    const rows = await Record.find({ runId: result.run._id }).lean();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ nodeId: 'saveOrder', table: 'orders', data: order });
+    const sends = sendsFor(result.run._id, 'notify');
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatchObject({ to: 'asha@example.com', subject: 'Order received' });
   });
 
-  it('no input: run.input and the trigger input are null', async () => {
+  it('no input: run.input and the trigger input are null (the run fails at once: no product for the query)', async () => {
     const id = await saveFixture('workflow-2-parallel-diamond.json', noRetries);
     const result = await runToEnd(id, undefined);
     expect(result.stored.input).toBeNull();
@@ -236,6 +253,113 @@ describe('startRun: queueing the trigger fails', () => {
   });
 });
 
+describe('startRun: trigger and triggerKey', () => {
+  const TICK_KEY = 'repeat:workflow-abc:1765620000000';
+
+  it('the triggerKey index is unique and only covers runs whose key is a string', async () => {
+    const indexes = await Run.collection.indexes();
+    const index = indexes.find((i) => i.key?.triggerKey === 1);
+    expect(index).toMatchObject({ unique: true, partialFilterExpression: { triggerKey: { $type: 'string' } } });
+  });
+
+  it('defaults to "manual" and stores no triggerKey field at all (never null)', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const { run, created } = await startRun(id, { city: 'Delhi' }, { queue: idleQueue() });
+
+    expect(created).toBe(true);
+    expect(run.trigger).toBe('manual');
+    const raw = await Run.collection.findOne({ _id: run._id });
+    expect(raw.trigger).toBe('manual');
+    expect(Object.hasOwn(raw, 'triggerKey')).toBe(false);
+  });
+
+  it('two manual runs (no key) both save fine', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const queue = idleQueue();
+    const first = await startRun(id, { city: 'Delhi' }, { queue });
+    const second = await startRun(id, { city: 'Delhi' }, { queue });
+
+    expect(String(first.run._id)).not.toBe(String(second.run._id));
+    expect(await Run.countDocuments()).toBe(2);
+    expect(queue.add).toHaveBeenCalledTimes(2);
+  });
+
+  it('saves trigger "webhook" when asked', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const { run } = await startRun(id, { city: 'Delhi' }, { queue: idleQueue(), trigger: 'webhook' });
+    expect((await Run.findById(run._id).lean()).trigger).toBe('webhook');
+  });
+
+  it('the same triggerKey twice: one run, the second call returns it with created false and does nothing else', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const queue = idleQueue();
+    const options = { queue, trigger: 'cron', triggerKey: TICK_KEY };
+
+    const first = await startRun(id, { city: 'Delhi' }, options);
+    const second = await startRun(id, { city: 'Oslo' }, options);
+
+    expect(first.created).toBe(true);
+    expect(second.created).toBe(false);
+    expect(String(second.run._id)).toBe(String(first.run._id));
+    expect(second.run).toMatchObject({ trigger: 'cron', triggerKey: TICK_KEY, input: { city: 'Delhi' } });
+    expect(await Run.countDocuments()).toBe(1);
+    expect(await NodeRun.countDocuments()).toBe(5);
+    expect(queue.add).toHaveBeenCalledTimes(1);
+  });
+
+  it('10 concurrent starts with the same triggerKey give exactly one run and one trigger job', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const queue = idleQueue();
+    const options = { queue, trigger: 'cron', triggerKey: TICK_KEY };
+
+    const results = await Promise.all(Array.from({ length: 10 }, () => startRun(id, { city: 'Delhi' }, options)));
+
+    expect(results.filter((r) => r.created)).toHaveLength(1);
+    expect(new Set(results.map((r) => String(r.run._id))).size).toBe(1);
+    expect(await Run.countDocuments()).toBe(1);
+    expect(await NodeRun.countDocuments()).toBe(5);
+    expect(queue.add).toHaveBeenCalledTimes(1);
+  });
+
+  it('different triggerKeys give different runs', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const queue = idleQueue();
+    await startRun(id, { city: 'Delhi' }, { queue, trigger: 'cron', triggerKey: `${TICK_KEY}-a` });
+    await startRun(id, { city: 'Delhi' }, { queue, trigger: 'cron', triggerKey: `${TICK_KEY}-b` });
+    expect(await Run.countDocuments()).toBe(2);
+  });
+
+  it('a duplicate key error on another index is rethrown, not treated as the same tick', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const duplicate = Object.assign(new Error('E11000 duplicate key error'), { code: 11000, keyPattern: { _id: 1 } });
+    vi.spyOn(Run, 'create').mockRejectedValueOnce(duplicate);
+    vi.spyOn(Run, 'findOne');
+
+    const err = await startRun(id, {}, { queue: idleQueue(), trigger: 'cron', triggerKey: TICK_KEY }).catch((e) => e);
+
+    expect(err).toBe(duplicate);
+    expect(Run.findOne).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ trigger: 'schedule' }, 'startRun: trigger must be one of manual, webhook, cron'],
+    [{ trigger: null }, 'startRun: trigger must be one of manual, webhook, cron'],
+    [{ triggerKey: null }, 'startRun: triggerKey must be a non-empty string when given'],
+    [{ triggerKey: '' }, 'startRun: triggerKey must be a non-empty string when given'],
+    [{ triggerKey: 42 }, 'startRun: triggerKey must be a non-empty string when given'],
+  ])('rejects bad options %j with a TypeError before anything is written', async (options, message) => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const queue = idleQueue();
+
+    const err = await startRun(id, {}, { queue, ...options }).catch((e) => e);
+
+    expect(err).toBeInstanceOf(TypeError);
+    expect(err.message).toBe(message);
+    expect(await Run.countDocuments()).toBe(0);
+    expect(queue.add).not.toHaveBeenCalled();
+  });
+});
+
 describe('listRuns', () => {
   it('returns the newest 50 runs of that workflow, small fields only', async () => {
     const id = await saveFixture('workflow-4-branching.json');
@@ -245,6 +369,7 @@ describe('listRuns', () => {
       workflowId: new mongoose.Types.ObjectId(workflowId),
       snapshot: { nodes: [], edges: [] },
       status: 'success',
+      trigger: 'manual',
       input: null,
       error: null,
       startedAt: new Date(base + i * 1000),
@@ -260,7 +385,34 @@ describe('listRuns', () => {
     expect(runs).toHaveLength(50);
     expect(runs[0].createdAt).toEqual(new Date(base + 54 * 1000));
     expect(runs.at(-1).createdAt).toEqual(new Date(base + 5 * 1000));
-    expect(Object.keys(runs[0]).sort()).toEqual(['_id', 'createdAt', 'error', 'finishedAt', 'startedAt', 'status']);
+    expect(Object.keys(runs[0]).sort()).toEqual([
+      '_id',
+      'createdAt',
+      'error',
+      'finishedAt',
+      'startedAt',
+      'status',
+      'trigger',
+    ]);
+  });
+
+  it('a run saved before M9 has no trigger field (missing means manual)', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    await Run.collection.insertOne({
+      workflowId: new mongoose.Types.ObjectId(id),
+      snapshot: { nodes: [], edges: [] },
+      status: 'success',
+      input: null,
+      error: null,
+      startedAt: new Date(),
+      finishedAt: new Date(),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const [old] = await listRuns(id);
+    expect(old.status).toBe('success');
+    expect(Object.hasOwn(old, 'trigger')).toBe(false);
   });
 
   it('gives NotFoundError for an unknown or bad workflow id', async () => {

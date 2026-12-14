@@ -11,21 +11,15 @@
     { "id": "wait", "type": "delay", "config": { "ms": 2000 } },
     {
       "id": "saveOrder",
-      "type": "transform",
-      "description": "Stand-in for Database Write (real node in Milestone 8).",
-      "config": {
-        "mapping": { "orderId": "orderId", "email": "email", "amount": "amount" },
-        "set": { "saved": true }
-      }
+      "type": "databaseWrite",
+      "description": "Writes the order to the records collection under (runId, saveOrder) and passes its input on.",
+      "config": { "table": "orders" }
     },
     {
       "id": "notify",
-      "type": "transform",
-      "description": "Stand-in for Send Email (real node in Milestone 8).",
-      "config": {
-        "mapping": { "to": "email", "orderId": "orderId" },
-        "set": { "subject": "Order received" }
-      }
+      "type": "sendEmail",
+      "description": "Emails the customer at the address in the order.",
+      "config": { "toPath": "email", "subject": "Order received" }
     }
   ],
   "edges": [

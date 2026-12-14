@@ -1,14 +1,16 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { NodeRun } from '../server/models/nodeRun.js';
+import { Record } from '../server/models/record.js';
 import { createQueue, deadLetterQueueName, DLQ_JOB_NAME } from '../server/queue.js';
 import { createWorkflow } from '../server/services/workflowService.js';
 import { startRun } from '../server/services/runService.js';
-import { executors } from '../shared/executors/index.js';
+import { createRecordService } from '../server/services/recordService.js';
 import { createNodeWorker } from '../worker/nodeWorker.js';
 import { useMemoryMongo } from './helpers/memoryMongo.js';
 import { useRedis, REDIS_TEST, uniqueQueueName, removeQueue } from './helpers/redis.js';
 import { waitForRun } from './helpers/runs.js';
+import { countingEmail } from './helpers/fixtures.js';
 
 useMemoryMongo();
 useRedis();
@@ -30,35 +32,29 @@ function alwaysFailing(workflow) {
   };
 }
 
-function createSideEffects() {
-  return { rows: new Map(), writes: [], sends: [] };
-}
-
-function registryWith(effects, { failAfterEffect = [] } = {}) {
-  return {
-    ...executors,
-    transform: {
-      ...executors.transform,
-      execute(input, config, context) {
-        const output = executors.transform.execute(input, config, context);
-        const { nodeId, idempotencyKey, attempt } = context;
-        if (nodeId === 'saveOrder') {
-          effects.writes.push({ key: idempotencyKey, attempt });
-          effects.rows.set(idempotencyKey, output);
-        }
-        if (nodeId === 'notify') {
-          effects.sends.push({ key: idempotencyKey, attempt, to: output.to });
-        }
-        if (failAfterEffect.includes(nodeId) && attempt === 1) {
-          throw new Error(`connection lost after the side effect of ${nodeId}`);
-        }
-        return output;
-      },
+function servicesWith({ failAfterWrite = false, failAfterSend = false } = {}) {
+  const records = createRecordService();
+  const mailer = countingEmail();
+  const writes = [];
+  const db = {
+    async writeRecord(args) {
+      const result = await records.writeRecord(args);
+      writes.push(`${args.runId}:${args.nodeId}`);
+      if (failAfterWrite && writes.length === 1) throw new Error('connection lost after the write');
+      return result;
     },
   };
+  const email = {
+    async send(args) {
+      const result = await mailer.send(args);
+      if (failAfterSend && mailer.sends.length === 1) throw new Error('connection lost after the send');
+      return result;
+    },
+  };
+  return { services: { db, email }, writes, sends: mailer.sends };
 }
 
-async function withWorker(registry, body) {
+async function withWorker(services, body) {
   const name = uniqueQueueName('test-idempotency');
   const errors = [];
   const onError = (err) => errors.push(err);
@@ -69,7 +65,7 @@ async function withWorker(registry, body) {
     deadLetters,
     ...REDIS_TEST,
     concurrency: 1,
-    registry,
+    services,
     onError,
     onFailed: () => {},
   });
@@ -94,9 +90,9 @@ async function runToEnd(workflow, queue) {
 }
 
 describe('workflow 3: retry demo', () => {
-  it('flaky fails twice, succeeds on attempt 3, and the run succeeds with an empty DLQ', async () => {
-    const effects = createSideEffects();
-    await withWorker(registryWith(effects), async ({ queue, deadLetters }) => {
+  it('flaky fails twice, succeeds on attempt 3, one email is sent, and the DLQ stays empty', async () => {
+    const { services, sends } = servicesWith();
+    await withWorker(services, async ({ queue, deadLetters }) => {
       const { runId, run, node } = await runToEnd(retryDemo, queue);
 
       expect(run.status).toBe('success');
@@ -106,15 +102,26 @@ describe('workflow 3: retry demo', () => {
         lastError: { name: 'Error', message: 'Flaky: planned failure (attempt 2 of 2)' },
         error: null,
       });
-      expect(node('notify').state).toBe('success');
-      expect(effects.sends).toEqual([{ key: `${runId}:notify`, attempt: 1, to: order.email }]);
+      expect(node('notify')).toMatchObject({
+        state: 'success',
+        attempts: 1,
+        output: { to: order.email, subject: 'Order processed after retries', messageId: expect.any(String) },
+      });
+      expect(sends).toEqual([
+        {
+          to: order.email,
+          subject: 'Order processed after retries',
+          text: JSON.stringify(order, null, 2),
+          idempotencyKey: `${runId}:notify`,
+        },
+      ]);
       expect(await deadLetters.getJobs(['waiting'])).toEqual([]);
     });
   }, RETRY_TEST_MS);
 
-  it('an always-failing flaky fails for good after its last attempt, notify is skipped, and one DLQ entry is filed', async () => {
-    const effects = createSideEffects();
-    await withWorker(registryWith(effects), async ({ queue, deadLetters }) => {
+  it('an always-failing flaky fails for good after its last attempt, notify is skipped, no email, one DLQ entry', async () => {
+    const { services, sends } = servicesWith();
+    await withWorker(services, async ({ queue, deadLetters }) => {
       const { runId, run, node } = await runToEnd(alwaysFailing(retryDemo), queue);
 
       expect(run.status).toBe('failed');
@@ -125,7 +132,7 @@ describe('workflow 3: retry demo', () => {
         error: { name: 'Error', message: 'Flaky: planned failure (attempt 2 of 99)' },
       });
       expect(node('notify').state).toBe('skipped');
-      expect(effects.sends).toEqual([]);
+      expect(sends).toEqual([]);
 
       const entries = await deadLetters.getJobs(['waiting']);
       expect(entries).toHaveLength(1);
@@ -143,52 +150,57 @@ describe('workflow 3: retry demo', () => {
 });
 
 describe('workflow 8: idempotency', () => {
-  it("flaky's retry does not run saveOrder again: one write, one row under runId:saveOrder", async () => {
-    const effects = createSideEffects();
-    await withWorker(registryWith(effects), async ({ queue }) => {
+  it("flaky's retry does not run saveOrder again: one write, one row, one email", async () => {
+    const { services, writes, sends } = servicesWith();
+    await withWorker(services, async ({ queue }) => {
       const { runId, run, node } = await runToEnd(idempotency, queue);
 
       expect(run.status).toBe('success');
       expect(node('flaky')).toMatchObject({ state: 'success', attempts: 2 });
-      expect(node('saveOrder')).toMatchObject({ state: 'success', attempts: 1 });
-      expect(effects.writes).toEqual([{ key: `${runId}:saveOrder`, attempt: 1 }]);
-      expect([...effects.rows.keys()]).toEqual([`${runId}:saveOrder`]);
-      expect(effects.sends).toHaveLength(1);
+      expect(node('saveOrder')).toMatchObject({ state: 'success', attempts: 1, output: order });
+      expect(writes).toEqual([`${runId}:saveOrder`]);
+      const rows = await Record.find({ runId }).lean();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ nodeId: 'saveOrder', table: 'orders', data: order });
+      expect(sends).toHaveLength(1);
+      expect(sends[0]).toMatchObject({ to: order.email, subject: 'Order saved', idempotencyKey: `${runId}:notify` });
     });
   }, RETRY_TEST_MS);
 
-  it('saveOrder writes, then fails on attempt 1: it runs twice with the same key, and there is still one row', async () => {
-    const effects = createSideEffects();
-    await withWorker(registryWith(effects, { failAfterEffect: ['saveOrder'] }), async ({ queue }) => {
+  it('saveOrder writes, then fails on attempt 1: it writes twice with the same key, and there is still one row', async () => {
+    const { services, writes } = servicesWith({ failAfterWrite: true });
+    await withWorker(services, async ({ queue }) => {
       const { runId, run, node } = await runToEnd(idempotency, queue);
 
       expect(run.status).toBe('success');
       expect(node('saveOrder')).toMatchObject({
         state: 'success',
         attempts: 2,
-        lastError: { name: 'Error', message: 'connection lost after the side effect of saveOrder' },
+        lastError: { name: 'Error', message: 'connection lost after the write' },
       });
       const key = `${runId}:saveOrder`;
-      expect(effects.writes).toEqual([
-        { key, attempt: 1 },
-        { key, attempt: 2 },
-      ]);
-      expect(effects.rows.size).toBe(1);
-      expect(effects.rows.get(key)).toEqual({ ...order, saved: true });
+      expect(writes).toEqual([key, key]);
+      const rows = await Record.find({ runId }).lean();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ nodeId: 'saveOrder', table: 'orders', data: order });
     });
   }, RETRY_TEST_MS);
 
   it('notify sends, then fails on attempt 1: the email is sent twice with the same key (at-least-once, never exactly-once)', async () => {
-    const effects = createSideEffects();
-    await withWorker(registryWith(effects, { failAfterEffect: ['notify'] }), async ({ queue }) => {
+    const { services, sends } = servicesWith({ failAfterSend: true });
+    await withWorker(services, async ({ queue }) => {
       const { runId, run, node } = await runToEnd(idempotency, queue);
 
       expect(run.status).toBe('success');
-      expect(node('notify')).toMatchObject({ state: 'success', attempts: 2 });
+      expect(node('notify')).toMatchObject({
+        state: 'success',
+        attempts: 2,
+        lastError: { name: 'Error', message: 'connection lost after the send' },
+      });
       const key = `${runId}:notify`;
-      expect(effects.sends).toEqual([
-        { key, attempt: 1, to: order.email },
-        { key, attempt: 2, to: order.email },
+      expect(sends.map((send) => [send.to, send.idempotencyKey])).toEqual([
+        [order.email, key],
+        [order.email, key],
       ]);
     });
   }, RETRY_TEST_MS);

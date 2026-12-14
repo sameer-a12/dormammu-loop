@@ -5,12 +5,9 @@
     { "id": "start", "type": "manual" },
     {
       "id": "saveOrder",
-      "type": "transform",
-      "description": "Stand-in for Database Write (real node in Milestone 8).",
-      "config": {
-        "mapping": { "orderId": "orderId", "email": "email", "amount": "amount" },
-        "set": { "saved": true }
-      }
+      "type": "databaseWrite",
+      "description": "Writes the order under (runId, saveOrder): a retry or redelivery updates the same row, never adds one.",
+      "config": { "table": "orders" }
     },
     {
       "id": "flaky",
@@ -20,12 +17,9 @@
     },
     {
       "id": "notify",
-      "type": "transform",
-      "description": "Stand-in for Send Email (real node in Milestone 8).",
-      "config": {
-        "mapping": { "to": "email", "orderId": "orderId" },
-        "set": { "subject": "Order saved" }
-      }
+      "type": "sendEmail",
+      "description": "Emails the customer. Email is at-least-once: a retry after a send sends again.",
+      "config": { "toPath": "email", "subject": "Order saved" }
     }
   ],
   "edges": [
