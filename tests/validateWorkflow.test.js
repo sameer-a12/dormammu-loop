@@ -19,6 +19,7 @@ describe('validateWorkflow: valid workflows', () => {
     'workflow-3-retry-demo.json',
     'workflow-4-branching.json',
     'workflow-5-failure-isolation.json',
+    'workflow-6-webhook.json',
     'workflow-8-idempotency.json',
   ])('accepts %s', (file) => {
     expect(validateWorkflow(loadFixture(file))).toEqual([]);
@@ -32,7 +33,7 @@ describe('validateWorkflow: returns the full list of problems', () => {
         node('m', 'manual'),
         node('a', 'transform', {}),
         node('b', 'delay', { ms: -1 }),
-        node('c', 'sendEmail'),
+        node('c', 'notARealType'),
       ],
       edges: [edge('m', 'a'), edge('a', 'b'), edge('b', 'a'), edge('m', 'c')],
     };
@@ -41,7 +42,7 @@ describe('validateWorkflow: returns the full list of problems', () => {
     expect(errors).toEqual(
       expect.arrayContaining([
         expect.stringMatching(/^graph: contains a cycle/),
-        'node "c": unknown type "sendEmail"',
+        'node "c": unknown type "notARealType"',
         'node "a": invalid config: config needs "mapping" and/or "set"',
         'node "b": invalid config: config.ms must be a whole number from 0 to 86400000 (got -1)',
       ]),
@@ -71,7 +72,7 @@ describe('validateWorkflow: stage 1 (shape, ids, JSON data, size)', () => {
       nodes: [
         node('a.b', 'manual'),
         node('__proto__', 'transform', { set: { ok: true } }),
-        node('x', 'sendEmail', { $where: 'evil' }),
+        node('x', 'notARealType', { $where: 'evil' }),
       ],
       edges: [edge('a.b', '__proto__')],
     };
@@ -102,11 +103,86 @@ describe('validateWorkflow: stage 1 (shape, ids, JSON data, size)', () => {
   });
 });
 
+describe('validateWorkflow: trigger configs', () => {
+  const SECRET = 'a1b2c3d4e5f6a7b8c9d0e1f2';
+  const withTrigger = (trigger) => ({
+    nodes: [trigger, node('t', 'transform', { set: { ok: true } })],
+    edges: [edge(trigger.id, 't')],
+  });
+
+  it('accepts a webhook workflow and a cron workflow', () => {
+    expect(validateWorkflow(withTrigger(node('hook', 'webhook', { secret: SECRET })))).toEqual([]);
+    expect(
+      validateWorkflow(withTrigger(node('tick', 'cron', { pattern: '*/5 * * * *', payload: { report: 'daily' } }))),
+    ).toEqual([]);
+  });
+
+  it('still accepts a manual trigger with no config', () => {
+    expect(validateWorkflow(withTrigger(node('m', 'manual')))).toEqual([]);
+  });
+
+  it('reports a bad trigger config with its node id', () => {
+    expect(validateWorkflow(withTrigger(node('tick', 'cron', { pattern: '*' })))).toEqual([
+      'node "tick": invalid config: config.pattern must have exactly 5 fields (minute hour day-of-month month day-of-week), got 1',
+    ]);
+    expect(validateWorkflow(withTrigger(node('tick', 'cron', { pattern: 'H * * * *' })))).toEqual([
+      'node "tick": invalid config: config.pattern must not use hashed values ("H"), because they change on every tick',
+    ]);
+  });
+
+  it('a webhook or cron trigger without config gets a clear problem', () => {
+    expect(validateWorkflow(withTrigger(node('hook', 'webhook')))).toEqual([
+      'node "hook": invalid config: config.secret is required',
+    ]);
+    expect(validateWorkflow(withTrigger(node('tick', 'cron')))).toEqual([
+      'node "tick": invalid config: config.pattern is required',
+    ]);
+  });
+
+  it('a trigger config that is an array or a string gets a clear problem', () => {
+    expect(validateWorkflow(withTrigger(node('hook', 'webhook', [SECRET])))).toEqual([
+      'node "hook": invalid config: config must be an object with a "secret"',
+    ]);
+    expect(validateWorkflow(withTrigger({ id: 'tick', type: 'cron', config: '* * * * *' }))).toEqual([
+      'node "tick": invalid config: config must be an object with a "pattern"',
+    ]);
+  });
+
+  it('never shows a bad webhook secret in the errors', () => {
+    const secret = 'my secret pw';
+    const errors = validateWorkflow(withTrigger(node('hook', 'webhook', { secret })));
+    expect(errors).toHaveLength(2);
+    expect(errors.join('\n')).not.toContain(secret);
+  });
+
+  it('checks retries on triggers too', () => {
+    expect(validateWorkflow(withTrigger(node('hook', 'webhook', { secret: SECRET, retries: 11 })))).toEqual([
+      expect.stringMatching(/^node "hook": invalid config: .*retries/),
+    ]);
+  });
+
+  it('runWorkflow passes the payload through a webhook trigger', async () => {
+    const result = await runWorkflow(withTrigger(node('hook', 'webhook', { secret: SECRET })), {
+      input: { title: 'Disk full', priority: 'high' },
+    });
+    expect(result.status).toBe('success');
+    expect(result.nodeRuns.hook.output).toEqual({ title: 'Disk full', priority: 'high' });
+  });
+});
+
 describe('validateWorkflow: setup errors are thrown, not returned', () => {
   it('throws EngineSetupError when an executor has a validateConfig that is not a function', () => {
     const broken = { execute: () => ({}), validateConfig: 'yes' };
     const graph = { nodes: [node('m', 'manual')], edges: [] };
     expect(() => validateWorkflow(graph, { registry: { ...executors, broken } })).toThrow(EngineSetupError);
+  });
+
+  it('throws EngineSetupError when a trigger has a validateConfig that is not a function', () => {
+    const triggers = { manual: { start: (p) => p, validateConfig: 'yes' } };
+    const graph = { nodes: [node('m', 'manual')], edges: [] };
+    expect(() => validateWorkflow(graph, { triggers })).toThrow(
+      new EngineSetupError('trigger "manual": "validateConfig" must be a function'),
+    );
   });
 });
 

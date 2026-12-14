@@ -95,11 +95,11 @@ describe('engine: checks before the run', () => {
   it('rejects an unknown node type', async () => {
     const spy = makeSpy();
     const graph = {
-      nodes: [node('m', 'manual'), node('s', 'spy'), node('e', 'sendEmail')],
+      nodes: [node('m', 'manual'), node('s', 'spy'), node('e', 'notARealType')],
       edges: [edge('m', 's'), edge('s', 'e')],
     };
     const err = await rejection(run(graph, { extraExecutors: { spy } }));
-    expect(err.errors).toContain('node "e": unknown type "sendEmail"');
+    expect(err.errors).toContain('node "e": unknown type "notARealType"');
     expect(spy.execute).not.toHaveBeenCalled();
   });
 

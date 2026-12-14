@@ -1,6 +1,6 @@
 import { loadConfig, ConfigError } from '../server/config.js';
 import { DbConnectError, hideCredentials } from '../server/db.js';
-import { RedisConnectError } from '../server/queue.js';
+import { RedisConnectError, TRIGGER_QUEUE_NAME } from '../server/queue.js';
 import { startWorker, createConsoleLogger } from './nodeWorker.js';
 
 const FORCE_EXIT_MS = 15_000;
@@ -25,6 +25,7 @@ async function main() {
   console.log(`Connected to Redis at ${config.redisHost}:${config.redisPort}`);
   console.log(`Worker ready (concurrency ${config.workerConcurrency})`);
   console.log('Recovery runs at start and every 60 s');
+  console.log(`Cron ticks handled on "${TRIGGER_QUEUE_NAME}"`);
   if (config.smtp) console.log(`Email via ${config.smtp.host}:${config.smtp.port}`);
   else console.warn('SMTP not configured (SMTP_USER, SMTP_PASS, EMAIL_FROM): Send Email nodes will fail');
   if (config.allowLocalHttp) console.log('Local HTTP allowed (ALLOW_LOCAL_HTTP=true): loopback only, for demos');

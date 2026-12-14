@@ -3,7 +3,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
-import { createQueue, deadLetterQueueName, RedisConnectError } from '../server/queue.js';
+import { createQueue, deadLetterQueueName, schedulerIdFor, RedisConnectError } from '../server/queue.js';
+import { syncSchedule } from '../server/services/scheduleService.js';
+import { Run } from '../server/models/run.js';
 import { createWorkflow } from '../server/services/workflowService.js';
 import { startRun } from '../server/services/runService.js';
 import { startWorker } from '../worker/nodeWorker.js';
@@ -28,6 +30,24 @@ const twoStep = {
   ],
   edges: [{ source: 'start', target: 'step' }],
 };
+
+const triggersFor = (queueName) => `${queueName}-triggers`;
+
+async function waitForDoc(read, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const doc = await read();
+    if (doc) return doc;
+    if (Date.now() > deadline) throw new Error(`waitForDoc: nothing found within ${timeoutMs} ms`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+async function removeWorkerQueues(queueName) {
+  for (const name of [queueName, deadLetterQueueName(queueName), triggersFor(queueName)]) {
+    await removeQueue(createQueue({ ...REDIS_TEST, name }));
+  }
+}
 
 function captureLogger() {
   const lines = [];
@@ -57,12 +77,13 @@ afterAll(async () => {
 describe('startWorker', () => {
   it('connects, runs a Worker on the given queue, and stop() closes everything', async () => {
     const queueName = uniqueQueueName('test-start-worker');
-    const { worker, queue, deadLetters, recovery, stop } = await startWorker({
+    const { worker, cronWorker, queue, deadLetters, recovery, stop } = await startWorker({
       mongodbUri: mongo.getUri('worker-test'),
       redisHost: REDIS_TEST.host,
       redisPort: REDIS_TEST.port,
       workerConcurrency: 3,
       queueName,
+      triggerQueueName: triggersFor(queueName),
     });
 
     try {
@@ -73,8 +94,11 @@ describe('startWorker', () => {
       expect(deadLetters.name).toBe(`${queueName}-dlq`);
       expect(deadLetters.opts.connection).not.toHaveProperty('enableOfflineQueue');
       expect(mongoose.connection.readyState).toBe(1);
+      expect(cronWorker.name).toBe(triggersFor(queueName));
       await worker.waitUntilReady();
+      await cronWorker.waitUntilReady();
       expect(worker.isRunning()).toBe(true);
+      expect(cronWorker.isRunning()).toBe(true);
       expect(recovery.isStopped()).toBe(false);
 
       const first = stop();
@@ -83,13 +107,13 @@ describe('startWorker', () => {
       await first;
 
       expect(worker.closed).toBe(true);
+      expect(cronWorker.closed).toBe(true);
       expect(queue.closed).toBe(true);
       expect(deadLetters.closed).toBe(true);
       expect(mongoose.connection.readyState).toBe(0);
     } finally {
       await stop();
-      await removeQueue(createQueue({ ...REDIS_TEST, name: queueName }));
-      await removeQueue(createQueue({ ...REDIS_TEST, name: deadLetterQueueName(queueName) }));
+      await removeWorkerQueues(queueName);
     }
   });
 
@@ -102,6 +126,7 @@ describe('startWorker', () => {
       redisPort: REDIS_TEST.port,
       workerConcurrency: 1,
       queueName,
+      triggerQueueName: triggersFor(queueName),
       recoveryIntervalMS: 200,
       services: { logger },
     });
@@ -115,8 +140,51 @@ describe('startWorker', () => {
       expect(lines).toContain('warn: recovery: node start: job added again (it was missing)');
     } finally {
       await stop();
-      await removeQueue(createQueue({ ...REDIS_TEST, name: queueName }));
-      await removeQueue(createQueue({ ...REDIS_TEST, name: deadLetterQueueName(queueName) }));
+      await removeWorkerQueues(queueName);
+    }
+  }, WORKER_TEST_MS);
+
+  it('its cron Worker starts a run for a promoted tick, and the run succeeds', async () => {
+    const queueName = uniqueQueueName('test-worker-cron');
+    const { lines, logger } = captureLogger();
+    const { stop } = await startWorker({
+      mongodbUri: mongo.getUri('worker-cron-test'),
+      redisHost: REDIS_TEST.host,
+      redisPort: REDIS_TEST.port,
+      workerConcurrency: 1,
+      queueName,
+      triggerQueueName: triggersFor(queueName),
+      services: { logger },
+    });
+    const triggerQueue = createQueue({ ...REDIS_TEST, name: triggersFor(queueName) });
+
+    try {
+      const saved = await createWorkflow({
+        name: 'cron through startWorker',
+        nodes: [
+          { id: 'tick', type: 'cron', config: { pattern: '0 9 * * 1', payload: { report: 'weekly' } } },
+          { id: 'step', type: 'transform', config: { mapping: { report: 'payload.report' } } },
+        ],
+        edges: [{ source: 'tick', target: 'step' }],
+      });
+      await syncSchedule(triggerQueue, saved);
+      const scheduler = await triggerQueue.getJobScheduler(schedulerIdFor(String(saved._id)));
+      const tickId = `repeat:${scheduler.key}:${scheduler.next}`;
+
+      await (await triggerQueue.getJob(tickId)).promote();
+      const run = await waitForDoc(() => Run.findOne({ triggerKey: tickId }).lean());
+      const finished = await waitForRun(run._id);
+
+      expect(finished).toMatchObject({
+        status: 'success',
+        trigger: 'cron',
+        input: { scheduledAt: new Date(scheduler.next).toISOString(), payload: { report: 'weekly' } },
+      });
+      expect(lines).toContain(`info: cron tick: run ${run._id} started`);
+    } finally {
+      await triggerQueue.close();
+      await stop();
+      await removeWorkerQueues(queueName);
     }
   }, WORKER_TEST_MS);
 
@@ -128,6 +196,7 @@ describe('startWorker', () => {
       redisPort: REDIS_TEST.port,
       workerConcurrency: 1,
       queueName,
+      triggerQueueName: triggersFor(queueName),
     });
 
     try {
@@ -148,8 +217,7 @@ describe('startWorker', () => {
       expect(rows[0]).toMatchObject({ nodeId: 'save', table: 'orders', data: { orderId: 'A1' } });
     } finally {
       await stop();
-      await removeQueue(createQueue({ ...REDIS_TEST, name: queueName }));
-      await removeQueue(createQueue({ ...REDIS_TEST, name: deadLetterQueueName(queueName) }));
+      await removeWorkerQueues(queueName);
     }
   }, WORKER_TEST_MS);
 
@@ -162,6 +230,7 @@ describe('startWorker', () => {
       redisPort: REDIS_TEST.port,
       workerConcurrency: 1,
       queueName,
+      triggerQueueName: triggersFor(queueName),
     };
     if (allowLocalHttp !== undefined) options.allowLocalHttp = allowLocalHttp;
     const { queue, stop } = await startWorker(options);
@@ -182,8 +251,7 @@ describe('startWorker', () => {
     } finally {
       await stop();
       await mock.close();
-      await removeQueue(createQueue({ ...REDIS_TEST, name: queueName }));
-      await removeQueue(createQueue({ ...REDIS_TEST, name: deadLetterQueueName(queueName) }));
+      await removeWorkerQueues(queueName);
     }
   }
 
@@ -213,6 +281,7 @@ describe('startWorker', () => {
       redisPort: REDIS_TEST.port,
       workerConcurrency: 1,
       queueName,
+      triggerQueueName: triggersFor(queueName),
     });
 
     try {
@@ -236,8 +305,7 @@ describe('startWorker', () => {
       });
     } finally {
       await stop();
-      await removeQueue(createQueue({ ...REDIS_TEST, name: queueName }));
-      await removeQueue(createQueue({ ...REDIS_TEST, name: deadLetterQueueName(queueName) }));
+      await removeWorkerQueues(queueName);
     }
   }, WORKER_TEST_MS);
 
@@ -251,6 +319,7 @@ describe('startWorker', () => {
       redisTimeoutMS: 500,
       workerConcurrency: 1,
       queueName: uniqueQueueName('test-worker-down'),
+      triggerQueueName: uniqueQueueName('test-worker-down-triggers'),
     }).catch((e) => e);
 
     expect(err).toBeInstanceOf(RedisConnectError);

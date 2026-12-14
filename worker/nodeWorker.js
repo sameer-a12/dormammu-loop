@@ -4,6 +4,7 @@ import { NodeRun } from '../server/models/nodeRun.js';
 import { connectDb, disconnectDb, hideCredentials } from '../server/db.js';
 import {
   QUEUE_NAME,
+  TRIGGER_QUEUE_NAME,
   deadLetterQueueName,
   addDeadLetter,
   addNodeJob,
@@ -18,6 +19,7 @@ import { NodeState, isFinal } from '../shared/nodeStates.js';
 import { triggers as defaultTriggers } from '../shared/triggers/index.js';
 import { executors as defaultExecutors } from '../shared/executors/index.js';
 import { createRecovery, startRecoveryLoop, RECOVERY_INTERVAL_MS } from './recovery.js';
+import { createCronWorker } from './cronWorker.js';
 import { createRecordService } from '../server/services/recordService.js';
 import { createHttpClient } from '../server/services/httpClient.js';
 import { createEmailService, smtpTransportOptions } from '../server/services/emailService.js';
@@ -288,6 +290,7 @@ export async function startWorker({
   redisTimeoutMS = REDIS_TIMEOUT_MS,
   workerConcurrency,
   queueName = QUEUE_NAME,
+  triggerQueueName = TRIGGER_QUEUE_NAME,
   recoveryIntervalMS = RECOVERY_INTERVAL_MS,
   allowLocalHttp = false,
   smtp = null,
@@ -320,6 +323,16 @@ export async function startWorker({
   });
 
   const logger = services?.logger;
+  const cronWorker = createCronWorker({
+    triggerQueueName,
+    queue,
+    host: redisHost,
+    port: redisPort,
+    logger,
+    onError: logWorkerError,
+    onFailed: logFailedJob,
+  });
+
   const { recoverOnce } = createRecovery({ queue, deadLetters, logger });
   const recovery = startRecoveryLoop({ recoverOnce, intervalMs: recoveryIntervalMS, logger });
 
@@ -327,6 +340,7 @@ export async function startWorker({
   function stop() {
     stopping ??= recovery
       .stop()
+      .then(() => cronWorker.close())
       .then(() => worker.close())
       .then(() => queue.close())
       .then(() => deadLetters.close())
@@ -334,5 +348,5 @@ export async function startWorker({
     return stopping;
   }
 
-  return { worker, queue, deadLetters, recovery, stop };
+  return { worker, cronWorker, queue, deadLetters, recovery, stop };
 }
