@@ -1,3 +1,5 @@
 
 import { manual } from './manual.js';
-export const triggers = Object.freeze({ manual });
+import { webhook } from './webhook.js';
+import { cron } from './cron.js';
+export const triggers = Object.freeze({ manual, webhook, cron });

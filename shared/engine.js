@@ -53,6 +53,9 @@ function checkSetup(triggers, registry) {
     if (typeof trigger?.start !== 'function') {
       throw new EngineSetupError(`trigger "${type}" has no start() function`);
     }
+    if (trigger.validateConfig !== undefined && typeof trigger.validateConfig !== 'function') {
+      throw new EngineSetupError(`trigger "${type}": "validateConfig" must be a function`);
+    }
   }
   for (const [type, executor] of Object.entries(registry)) {
     if (typeof executor?.execute !== 'function') {
@@ -172,9 +175,13 @@ function inspectWorkflow(graphJson, triggers, registry) {
   errors.push(...checked.errors);
 
   for (const [id, node] of graph.nodes) {
-    const executor = Object.hasOwn(registry, node.type) ? registry[node.type] : null;
+    const handler = Object.hasOwn(triggers, node.type)
+      ? triggers[node.type]
+      : Object.hasOwn(registry, node.type)
+        ? registry[node.type]
+        : null;
     const problems = [...checkRetries(node.config ?? {})];
-    if (executor?.validateConfig) problems.push(...executor.validateConfig(node.config ?? {}));
+    if (handler?.validateConfig) problems.push(...handler.validateConfig(node.config ?? {}));
     for (const problem of problems) {
       errors.push(`node "${id}": invalid config: ${problem}`);
     }
