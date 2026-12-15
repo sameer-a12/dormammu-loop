@@ -23,7 +23,7 @@ export async function waitForRun(runId, { timeoutMs = 4000 } = {}) {
 }
 
 export function useTestWorker(redis, { services = {} } = {}) {
-  const ctx = { queue: null, deadLetters: null, worker: null, errors: [], failures: [] };
+  const ctx = { queue: null, deadLetters: null, triggerQueue: null, worker: null, errors: [], failures: [] };
 
   beforeAll(async () => {
     if (!redis.client) return;
@@ -31,6 +31,7 @@ export function useTestWorker(redis, { services = {} } = {}) {
     const onError = (err) => ctx.errors.push(err);
     ctx.queue = createQueue({ ...REDIS_TEST, name, onError });
     ctx.deadLetters = createQueue({ ...REDIS_TEST, name: deadLetterQueueName(name), onError });
+    ctx.triggerQueue = createQueue({ ...REDIS_TEST, name: uniqueQueueName('test-triggers'), onError });
     ctx.worker = createNodeWorker({
       queue: ctx.queue,
       deadLetters: ctx.deadLetters,
@@ -47,6 +48,7 @@ export function useTestWorker(redis, { services = {} } = {}) {
     if (ctx.worker) await ctx.worker.close();
     if (ctx.queue) await removeQueue(ctx.queue);
     if (ctx.deadLetters) await removeQueue(ctx.deadLetters);
+    if (ctx.triggerQueue) await removeQueue(ctx.triggerQueue);
   });
 
   return ctx;

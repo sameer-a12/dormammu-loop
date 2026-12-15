@@ -6,14 +6,16 @@ import {
   listWorkflows,
 } from '../services/workflowService.js';
 import { startRun, listRuns } from '../services/runService.js';
+import { syncAfterSave } from '../services/scheduleService.js';
 import { BadRequestError } from '../errors.js';
 import { toApi } from '../toApi.js';
 
-export function createWorkflowsRouter({ queue }) {
+export function createWorkflowsRouter({ queue, triggerQueue }) {
   const router = Router();
 
   router.post('/', async (req, res) => {
     const workflow = await createWorkflow(req.body);
+    await syncAfterSave(triggerQueue, workflow);
     res.status(201).json(toApi(workflow));
   });
 
@@ -29,6 +31,7 @@ export function createWorkflowsRouter({ queue }) {
 
   router.put('/:id', async (req, res) => {
     const workflow = await updateWorkflow(req.params.id, req.body);
+    await syncAfterSave(triggerQueue, workflow);
     res.json(toApi(workflow));
   });
 

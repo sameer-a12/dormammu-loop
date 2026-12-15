@@ -1,5 +1,6 @@
 import { Queue } from 'bullmq';
 import { NodeRun } from './models/nodeRun.js';
+import { logEntry, pushLog } from './models/logEntry.js';
 import { NodeState } from '../shared/nodeStates.js';
 import { attemptsFor } from '../shared/retries.js';
 
@@ -19,6 +20,19 @@ export const jobOptions = Object.freeze({
 });
 
 export const BACKOFF = Object.freeze({ type: 'exponential', delay: 1000, jitter: 0.5 });
+
+export const TRIGGER_QUEUE_NAME = 'workflow-triggers';
+export const TICK_JOB_NAME = 'cron-tick';
+
+export const TICK_JOB_OPTIONS = Object.freeze({
+  ...jobOptions,
+  attempts: 3,
+  backoff: BACKOFF,
+});
+
+export function schedulerIdFor(workflowId) {
+  return `workflow-${workflowId}`;
+}
 
 function delayFor(node) {
   const ms = node?.config?.ms;
@@ -94,10 +108,16 @@ function unclaimed(runId, nodeId) {
   return { runId, nodeId, state: NodeState.PENDING, queuedAt: null };
 }
 
+function queuedMessage(node) {
+  const delay = delayFor(node);
+  return delay > 0 ? `queued, waits ${delay} ms` : 'queued';
+}
+
 export async function claimAndEnqueue(queue, runId, node) {
+  const queuedAt = new Date();
   const result = await NodeRun.updateOne(
     unclaimed(runId, node.id),
-    { $set: { queuedAt: new Date() } },
+    pushLog({ $set: { queuedAt } }, logEntry('info', queuedMessage(node), { at: queuedAt })),
     { upsert: false, runValidators: true },
   );
   if (result.matchedCount === 0) return false;
@@ -106,9 +126,10 @@ export async function claimAndEnqueue(queue, runId, node) {
 }
 
 export async function claimSkip(runId, nodeId) {
+  const finishedAt = new Date();
   const result = await NodeRun.updateOne(
     unclaimed(runId, nodeId),
-    { $set: { state: NodeState.SKIPPED, finishedAt: new Date() } },
+    pushLog({ $set: { state: NodeState.SKIPPED, finishedAt } }, logEntry('info', 'skipped', { at: finishedAt })),
     { upsert: false, runValidators: true },
   );
   return result.matchedCount === 1;
