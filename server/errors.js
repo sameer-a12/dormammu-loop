@@ -14,6 +14,13 @@ export class NotFoundError extends Error {
   }
 }
 
+export class UnauthorizedError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
 export class ServiceUnavailableError extends Error {
   constructor(message, options) {
     super(message, options);

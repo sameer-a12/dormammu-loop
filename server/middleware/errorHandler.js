@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { BadRequestError, NotFoundError, ServiceUnavailableError } from '../errors.js';
+import { BadRequestError, NotFoundError, UnauthorizedError, ServiceUnavailableError } from '../errors.js';
 import { hideCredentials } from '../db.js';
 
 function send(res, status, code, message, details) {
@@ -20,6 +20,7 @@ export function errorHandler(err, req, res, next) {
 
   if (err instanceof BadRequestError) return send(res, 400, 'BAD_REQUEST', err.message, err.details);
   if (err instanceof NotFoundError) return send(res, 404, 'NOT_FOUND', err.message);
+  if (err instanceof UnauthorizedError) return send(res, 401, 'UNAUTHORIZED', err.message);
   if (err instanceof ServiceUnavailableError) {
     logError(err.cause ?? err);
     return send(res, 503, 'SERVICE_UNAVAILABLE', err.message);
