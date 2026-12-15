@@ -2,6 +2,7 @@ import { Worker, UnrecoverableError } from 'bullmq';
 import { Run } from '../server/models/run.js';
 import { NodeRun } from '../server/models/nodeRun.js';
 import { connectDb, disconnectDb, hideCredentials } from '../server/db.js';
+import { logEntry, errorText, pushLog } from '../server/models/logEntry.js';
 import {
   QUEUE_NAME,
   TRIGGER_QUEUE_NAME,
@@ -80,7 +81,9 @@ export function createJobHandler({
     const { runId, nodeId } = job.data;
     const node = graph.nodes.get(nodeId);
     const attempt = job.attemptsMade + 1;
-    const isLastAttempt = attempt >= (job.opts?.attempts ?? 1);
+    const maxAttempts = job.opts?.attempts ?? 1;
+    const isLastAttempt = attempt >= maxAttempts;
+    const attemptLabel = `attempt ${attempt} of ${maxAttempts}`;
 
     await loadParentOutputs(runId, graph.parents.get(nodeId), nodeRuns);
     const { input, inputError, parents } = prepareNode(graph, nodeId, {
@@ -89,9 +92,13 @@ export function createJobHandler({
       nodeRuns,
     });
 
+    const startedAt = new Date();
     const marked = await NodeRun.updateOne(
       { runId, nodeId, state: { $in: [NodeState.PENDING, NodeState.RUNNING] } },
-      { $set: { state: NodeState.RUNNING, startedAt: new Date(), input } },
+      pushLog(
+        { $set: { state: NodeState.RUNNING, startedAt, input } },
+        logEntry('info', `${attemptLabel} started`, { at: startedAt }),
+      ),
       CONDITIONAL,
     );
     if (marked.matchedCount === 0) return null;
@@ -114,31 +121,38 @@ export function createJobHandler({
     if (!result.ok && result.retryable && !isLastAttempt) {
       const kept = await NodeRun.updateOne(
         { runId, nodeId, state: NodeState.RUNNING },
-        { $set: { attempts: attempt, lastError: result.error } },
+        pushLog(
+          { $set: { attempts: attempt, lastError: result.error } },
+          logEntry('warn', `${attemptLabel} failed, retrying: ${errorText(result.error)}`),
+        ),
         CONDITIONAL,
       );
       if (kept.matchedCount === 1) throw attemptError(result.error);
       return null;
     }
 
+    const finishedAt = new Date();
     const changes = result.ok
       ? {
           state: NodeState.SUCCESS,
           output: result.output,
           branch: result.branch,
           attempts: attempt,
-          finishedAt: new Date(),
+          finishedAt,
         }
       : {
           state: NodeState.FAILED,
           error: result.error,
           lastError: result.error,
           attempts: attempt,
-          finishedAt: new Date(),
+          finishedAt,
         };
+    const line = result.ok
+      ? logEntry('info', 'success', { at: finishedAt, output: result.output })
+      : logEntry('error', `failed: ${errorText(result.error)}`, { at: finishedAt });
     const saved = await NodeRun.updateOne(
       { runId, nodeId, state: NodeState.RUNNING },
-      { $set: changes },
+      pushLog({ $set: changes }, line),
       CONDITIONAL,
     );
     if (saved.matchedCount === 0) return null;
@@ -204,9 +218,11 @@ export function createJobHandler({
     const docs = await NodeRun.find({ runId }).select({ _id: 0, state: 1 }).lean();
     const status = finalRunStatus(docs.map((doc) => doc.state));
     if (status === 'running') return;
+    const finishedAt = new Date();
+    const level = status === 'success' ? 'info' : 'error';
     const result = await Run.updateOne(
       { _id: runId, status: 'running' },
-      { $set: { status, finishedAt: new Date() } },
+      pushLog({ $set: { status, finishedAt } }, logEntry(level, `run ${status}`, { at: finishedAt })),
       CONDITIONAL,
     );
     if (result.matchedCount === 1) logger.info(`run ${runId}: ${status}`, { runId });
