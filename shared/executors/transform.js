@@ -1,4 +1,5 @@
 import { readPath } from '../readPath.js';
+import { PermanentNodeError } from '../nodeErrors.js';
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -50,7 +51,7 @@ export const transform = Object.freeze({
       else missing.push(path);
     }
     if (missing.length > 0) {
-      throw new Error(`Transform: missing path(s) in input: ${missing.join(', ')}`);
+      throw new PermanentNodeError(`Transform: missing path(s) in input: ${missing.join(', ')}`);
     }
 
     for (const [key, value] of Object.entries(config.set ?? {})) {

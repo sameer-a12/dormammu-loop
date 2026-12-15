@@ -1,0 +1,34 @@
+{
+  "name": "Webhook Handler",
+  "description": "Demo workflow 6: Webhook -> Transform -> Conditional (priority is high) -> true: Send Email. The request body is the run input; a low priority skips the email; a missing priority fails at once.",
+  "nodes": [
+    {
+      "id": "hook",
+      "type": "webhook",
+      "description": "Starts a run when POST /api/webhooks/<workflowId> is called with this secret in the X-Webhook-Secret header. The request body becomes the run input.",
+      "config": { "secret": "fixture-6-test-secret-0001" }
+    },
+    {
+      "id": "normalize",
+      "type": "transform",
+      "description": "Keeps only the fields the rest of the workflow needs. A missing field fails the node at once.",
+      "config": { "mapping": { "title": "title", "priority": "priority" } }
+    },
+    {
+      "id": "isHigh",
+      "type": "conditional",
+      "config": { "path": "priority", "operator": "eq", "value": "high" }
+    },
+    {
+      "id": "alert",
+      "type": "sendEmail",
+      "description": "Emails the team the normalized event when its priority is high.",
+      "config": { "to": "ops@example.com", "subject": "High priority event" }
+    }
+  ],
+  "edges": [
+    { "source": "hook", "target": "normalize" },
+    { "source": "normalize", "target": "isHigh" },
+    { "source": "isHigh", "target": "alert", "branch": "true" }
+  ]
+}

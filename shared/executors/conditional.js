@@ -1,4 +1,5 @@
 import { readPath } from '../readPath.js';
+import { PermanentNodeError } from '../nodeErrors.js';
 
 const COMPARE = Object.freeze({
   eq: (a, b) => a === b,
@@ -54,10 +55,10 @@ export const conditional = Object.freeze({
     const { path, operator, value } = config;
     const result = readPath(input, path);
     if (!result.found) {
-      throw new Error(`Conditional: missing path in input: ${path}`);
+      throw new PermanentNodeError(`Conditional: missing path in input: ${path}`);
     }
     if (NUMBER_OPERATORS.has(operator) && !isFiniteNumber(result.value)) {
-      throw new Error(
+      throw new PermanentNodeError(
         `Conditional: "${path}" must be a number for "${operator}" (got ${JSON.stringify(result.value)})`,
       );
     }

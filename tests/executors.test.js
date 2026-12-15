@@ -6,6 +6,16 @@ import { merge } from '../shared/executors/merge.js';
 import { flaky } from '../shared/executors/flaky.js';
 import { executors } from '../shared/executors/index.js';
 import { manual } from '../shared/triggers/manual.js';
+import { PermanentNodeError } from '../shared/nodeErrors.js';
+
+function thrown(fn) {
+  try {
+    fn();
+  } catch (err) {
+    return err;
+  }
+  throw new Error('expected the call to throw');
+}
 
 function deepFreeze(value) {
   if (typeof value === 'object' && value !== null) {
@@ -49,22 +59,31 @@ describe('Transform executor', () => {
     expect(out).toEqual({ age: null });
   });
 
-  it('fails on a truly missing path', () => {
-    expect(() =>
-      transform.execute({ user: {} }, { mapping: { age: 'user.age' } }),
-    ).toThrow(/missing path\(s\) in input: user\.age/);
+  it('fails on a truly missing path with a PermanentNodeError (the same input on every retry)', () => {
+    const err = thrown(() => transform.execute({ user: {} }, { mapping: { age: 'user.age' } }));
+    expect(err).toBeInstanceOf(PermanentNodeError);
+    expect(err.retryable).toBe(false);
+    expect(err.message).toBe('Transform: missing path(s) in input: user.age');
+  });
+
+  it('lists every missing path in one error', () => {
+    const err = thrown(() =>
+      transform.execute({ user: {} }, { mapping: { age: 'user.age', name: 'user.name', ok: 'user' } }),
+    );
+    expect(err).toBeInstanceOf(PermanentNodeError);
+    expect(err.message).toBe('Transform: missing path(s) in input: user.age, user.name');
   });
 
   it('fails when a path goes through null', () => {
     expect(() =>
       transform.execute({ user: null }, { mapping: { name: 'user.name' } }),
-    ).toThrow(/missing path/);
+    ).toThrow(PermanentNodeError);
   });
 
   it('fails when a path goes through a primitive', () => {
     expect(() =>
       transform.execute({ user: 'Asha' }, { mapping: { len: 'user.length' } }),
-    ).toThrow(/missing path/);
+    ).toThrow(PermanentNodeError);
   });
 
   it('does not treat inherited keys as present', () => {
@@ -84,6 +103,12 @@ describe('Transform executor', () => {
     ['same key in mapping and set', { mapping: { a: 'user.name' }, set: { a: 1 } }],
   ])('fails on bad config: %s', (_label, config) => {
     expect(() => transform.execute(input, config)).toThrow(/invalid config/);
+  });
+
+  it('a bad config at run time stays a plain Error (the save check already rules it out)', () => {
+    const err = thrown(() => transform.execute(input, {}));
+    expect(err).not.toBeInstanceOf(PermanentNodeError);
+    expect(err.retryable).toBeUndefined();
   });
 
   it('does not change its input', () => {
@@ -179,20 +204,28 @@ describe('Conditional executor', () => {
     expect(conditional.execute({ x: null }, cond('x', 'eq', null)).branch).toBe('true');
   });
 
-  it('fails when the path is missing', () => {
-    expect(() => conditional.execute({ city: 'Pune' }, cond('temperature', 'gt', 35))).toThrow(
-      /missing path in input: temperature/,
-    );
+  it('fails when the path is missing, with a PermanentNodeError', () => {
+    const err = thrown(() => conditional.execute({ city: 'Pune' }, cond('temperature', 'gt', 35)));
+    expect(err).toBeInstanceOf(PermanentNodeError);
+    expect(err.retryable).toBe(false);
+    expect(err.message).toBe('Conditional: missing path in input: temperature');
   });
 
   it.each([
     ['a string', '36'],
     ['null', null],
     ['an object', { c: 36 }],
-  ])('fails when gt gets %s instead of a number', (_label, temperature) => {
-    expect(() => conditional.execute({ temperature }, cond('temperature', 'gt', 35))).toThrow(
-      /must be a number for "gt"/,
-    );
+  ])('fails when gt gets %s instead of a number, with a PermanentNodeError', (_label, temperature) => {
+    const err = thrown(() => conditional.execute({ temperature }, cond('temperature', 'gt', 35)));
+    expect(err).toBeInstanceOf(PermanentNodeError);
+    expect(err.retryable).toBe(false);
+    expect(err.message).toMatch(/must be a number for "gt"/);
+  });
+
+  it('a bad config at run time stays a plain Error (the save check already rules it out)', () => {
+    const err = thrown(() => conditional.execute({ a: 1 }, cond('a', 'contains', 1)));
+    expect(err).not.toBeInstanceOf(PermanentNodeError);
+    expect(err.retryable).toBeUndefined();
   });
 
   it.each([
