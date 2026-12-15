@@ -438,3 +438,112 @@ describe('getRun', () => {
     await expect(getRun('abc')).rejects.toBeInstanceOf(NotFoundError);
   });
 });
+
+describe('startRun: logs', () => {
+  const messagesOf = (doc) => doc.logs.map((line) => line.message);
+
+  it('the run starts with one line "run started (trigger: manual)" at its startedAt', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const { run } = await startRun(id, { city: 'Delhi' }, { queue: idleQueue() });
+
+    const stored = await Run.findById(run._id).lean();
+    expect(stored.logCount).toBe(1);
+    expect(stored.logs).toEqual([{ at: stored.startedAt, level: 'info', message: 'run started (trigger: manual)' }]);
+  });
+
+  it('the line names the trigger the run was started with', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const { run } = await startRun(id, { city: 'Delhi' }, { queue: idleQueue(), trigger: 'webhook' });
+    expect(messagesOf(await Run.findById(run._id).lean())).toEqual(['run started (trigger: webhook)']);
+  });
+
+  it('the trigger node gets "queued"; every other node starts with no lines', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const { run } = await startRun(id, { city: 'Delhi' }, { queue: idleQueue() });
+
+    const nodeRuns = await NodeRun.find({ runId: run._id }).lean();
+    expect(nodeRuns).toHaveLength(5);
+    for (const nodeRun of nodeRuns) {
+      if (nodeRun.nodeId === 'start') {
+        expect(nodeRun.logCount).toBe(1);
+        expect(nodeRun.logs).toEqual([{ at: nodeRun.queuedAt, level: 'info', message: 'queued' }]);
+      } else {
+        expect(nodeRun).toMatchObject({ logs: [], logCount: 0 });
+      }
+    }
+  });
+
+  it('when queueing the trigger fails, the run gets "run failed: <error>" at its finishedAt', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+
+    await startRun(id, { city: 'Delhi' }, { queue: brokenQueue() }).catch(() => {});
+
+    const stored = await Run.findOne().lean();
+    expect(stored.logCount).toBe(2);
+    expect(messagesOf(stored)).toEqual(['run started (trigger: manual)', 'run failed: Error: Redis is down']);
+    expect(stored.logs[1]).toEqual({ at: stored.finishedAt, level: 'error', message: 'run failed: Error: Redis is down' });
+  });
+
+  it('the "run failed" line hides credentials', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+
+    await startRun(id, { city: 'Delhi' }, { queue: brokenQueue('connect to redis://user:secret@host failed') }).catch(
+      () => {},
+    );
+
+    const stored = await Run.findOne().lean();
+    expect(stored.logs[1].message).toBe('run failed: Error: connect to redis://***@host failed');
+    expect(JSON.stringify(stored.logs)).not.toContain('secret');
+  });
+
+  it('a "run failed" line is not written over a run that is no longer running', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const queue = {
+      add: vi.fn(async () => {
+        await Run.updateOne({}, { $set: { status: 'success' } });
+        throw new Error('Redis is down');
+      }),
+    };
+
+    await startRun(id, { temperature: 40 }, { queue }).catch(() => {});
+
+    expect(messagesOf(await Run.findOne().lean())).toEqual(['run started (trigger: manual)']);
+  });
+
+  it('the same triggerKey twice writes "run started" once', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const options = { queue: idleQueue(), trigger: 'cron', triggerKey: 'repeat:workflow-abc:1765620000000' };
+
+    await startRun(id, { city: 'Delhi' }, options);
+    await startRun(id, { city: 'Delhi' }, options);
+
+    const stored = await Run.findOne().lean();
+    expect(stored.logCount).toBe(1);
+    expect(messagesOf(stored)).toEqual(['run started (trigger: cron)']);
+  });
+
+  it('a run saved before M10 (no logs fields) still lists and reads fine', async () => {
+    const id = await saveFixture('workflow-4-branching.json');
+    const { insertedId } = await Run.collection.insertOne({
+      workflowId: new mongoose.Types.ObjectId(id),
+      snapshot: { nodes: [], edges: [] },
+      status: 'success',
+      trigger: 'manual',
+      input: null,
+      error: null,
+      startedAt: new Date(),
+      finishedAt: new Date(),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const [listed] = await listRuns(id);
+    expect(String(listed._id)).toBe(String(insertedId));
+
+    const { run, nodeRuns } = await getRun(String(insertedId));
+    expect(run.status).toBe('success');
+    expect(Object.hasOwn(run, 'logs')).toBe(false);
+    expect(Object.hasOwn(run, 'logCount')).toBe(false);
+    expect(nodeRuns).toEqual([]);
+  });
+});

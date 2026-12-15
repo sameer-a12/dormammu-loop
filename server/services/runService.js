@@ -1,6 +1,7 @@
 import { Workflow } from '../models/workflow.js';
-import { Run } from '../models/run.js';
+import { Run, RUN_TRIGGERS } from '../models/run.js';
 import { NodeRun } from '../models/nodeRun.js';
+import { logEntry, errorText, pushLog } from '../models/logEntry.js';
 import { validateWorkflow, prepareWorkflow } from '../../shared/engine.js';
 import { toPlainError } from '../../shared/steps.js';
 import { buildGraph } from '../../shared/graph.js';
@@ -13,10 +14,14 @@ import { claimAndEnqueue } from '../queue.js';
 const RUN_HISTORY_LIMIT = 50;
 
 async function markRunFailed(runId, err) {
+  const finishedAt = new Date();
   try {
     await Run.updateOne(
       { _id: runId, status: 'running' },
-      { $set: { status: 'failed', error: toPlainError(err), finishedAt: new Date() } },
+      pushLog(
+        { $set: { status: 'failed', error: toPlainError(err), finishedAt } },
+        logEntry('error', `run failed: ${errorText(err)}`, { at: finishedAt }),
+      ),
       { runValidators: true },
     );
   } catch (markErr) {
@@ -25,7 +30,33 @@ async function markRunFailed(runId, err) {
   }
 }
 
-export async function startRun(workflowId, input, { queue } = {}) {
+function isTriggerKeyDuplicate(err) {
+  return err?.code === 11000 && Object.hasOwn(err.keyPattern ?? {}, 'triggerKey');
+}
+
+function checkTriggerOptions(trigger, triggerKey) {
+  if (!RUN_TRIGGERS.includes(trigger)) {
+    throw new TypeError(`startRun: trigger must be one of ${RUN_TRIGGERS.join(', ')}`);
+  }
+  if (triggerKey !== undefined && (typeof triggerKey !== 'string' || triggerKey.length === 0)) {
+    throw new TypeError('startRun: triggerKey must be a non-empty string when given');
+  }
+}
+
+async function createRun(fields, triggerKey) {
+  if (triggerKey === undefined) return { run: (await Run.create(fields)).toObject(), created: true };
+  try {
+    return { run: (await Run.create({ ...fields, triggerKey })).toObject(), created: true };
+  } catch (err) {
+    if (!isTriggerKeyDuplicate(err)) throw err;
+    const existing = await Run.findOne({ triggerKey }).lean();
+    if (!existing) throw err;
+    return { run: existing, created: false };
+  }
+}
+
+export async function startRun(workflowId, input, { queue, trigger = 'manual', triggerKey } = {}) {
+  checkTriggerOptions(trigger, triggerKey);
   if (!isObjectIdHex(workflowId)) throw new NotFoundError('workflow not found');
   const workflow = await Workflow.findById(workflowId).lean();
   if (!workflow) throw new NotFoundError('workflow not found');
@@ -39,7 +70,20 @@ export async function startRun(workflowId, input, { queue } = {}) {
   if (errors.length > 0) throw new BadRequestError('workflow is no longer valid', errors);
   const { graph, triggerId } = prepareWorkflow(snapshot);
 
-  const run = await Run.create({ workflowId, snapshot, input: runInput, startedAt: new Date() });
+  const startedAt = new Date();
+  const { run, created } = await createRun(
+    {
+      workflowId,
+      snapshot,
+      input: runInput,
+      trigger,
+      startedAt,
+      logs: [logEntry('info', `run started (trigger: ${trigger})`, { at: startedAt })],
+      logCount: 1,
+    },
+    triggerKey,
+  );
+  if (!created) return { run, created };
 
   try {
     await NodeRun.insertMany(snapshot.nodes.map((node) => ({ runId: run._id, nodeId: node.id, state: 'pending' })));
@@ -61,7 +105,7 @@ export async function startRun(workflowId, input, { queue } = {}) {
     throw err;
   }
 
-  return { run: run.toObject() };
+  return { run, created };
 }
 
 
@@ -72,7 +116,7 @@ export async function listRuns(workflowId) {
   return Run.find({ workflowId })
     .sort({ createdAt: -1 })
     .limit(RUN_HISTORY_LIMIT)
-    .select('status error startedAt finishedAt createdAt')
+    .select('status trigger error startedAt finishedAt createdAt')
     .lean();
 }
 
