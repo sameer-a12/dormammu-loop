@@ -1,31 +1,33 @@
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
-import { readFileSync } from 'node:fs';
 import request from 'supertest';
 import mongoose from 'mongoose';
 import { createApp } from '../server/app.js';
 import { Workflow } from '../server/models/workflow.js';
 import { Run } from '../server/models/run.js';
 import { NodeRun } from '../server/models/nodeRun.js';
+import { schedulerIdFor, TICK_JOB_NAME } from '../server/queue.js';
 import { buildGraph } from '../shared/graph.js';
 import { topologicalSort } from '../shared/topologicalSort.js';
 import { useMemoryMongo } from './helpers/memoryMongo.js';
 import { useRedis } from './helpers/redis.js';
 import { useTestWorker, waitForRun as waitForRunInDb } from './helpers/runs.js';
+import { testServices, loadFixture, useMockApi } from './helpers/fixtures.js';
 
 useMemoryMongo();
+const mock = useMockApi();
 const redis = useRedis();
-const worker = useTestWorker(redis);
+const worker = useTestWorker(redis, { services: testServices() });
 
 let app = null;
 beforeAll(() => {
-  if (worker.queue) app = createApp({ queue: worker.queue });
+  if (worker.queue) app = createApp({ queue: worker.queue, triggerQueue: worker.triggerQueue });
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
+const fixture = (name) => loadFixture(name, { mockUrl: mock.url });
 const unknownId = () => String(new mongoose.Types.ObjectId());
 
 const noRetries = (workflow) => ({
@@ -152,14 +154,14 @@ describe('runs API', () => {
   it('POST a run: 202 with runId and Location, then it finishes with every node final', async () => {
     const id = await saveBranching();
 
-    const start = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { city: 'Pune', temperature: 40 } });
+    const start = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { city: 'Delhi' } });
     expect(start.status).toBe(202);
     expect(start.body).toEqual({ runId: expect.any(String), status: 'running' });
     expect(start.headers.location).toBe(`/api/runs/${start.body.runId}`);
 
     const { run, nodeRuns } = await waitForRun(start.body.runId);
     expectApiShape(run);
-    expect(run).toMatchObject({ id: start.body.runId, status: 'success', error: null, input: { city: 'Pune', temperature: 40 } });
+    expect(run).toMatchObject({ id: start.body.runId, status: 'success', error: null, input: { city: 'Delhi' } });
 
     const expectedOrder = topologicalSort(buildGraph(fixture('workflow-4-branching.json')));
     expect(nodeRuns.map((n) => n.nodeId)).toEqual(expectedOrder);
@@ -171,7 +173,7 @@ describe('runs API', () => {
     expect(nodeRuns.find((n) => n.nodeId === 'normalLog').state).toBe('skipped');
   });
 
-  it('POST a run with no body: 202, input stored as null', async () => {
+  it('POST a run with no body: 202, input stored as null (the run fails at once: no city for the query)', async () => {
     const id = await saveBranching(noRetries(fixture('workflow-4-branching.json')));
     const start = await request(app).post(`/api/workflows/${id}/runs`);
     expect(start.status).toBe(202);
@@ -200,8 +202,8 @@ describe('runs API', () => {
 
   it('GET run history: each run has id and only the small fields', async () => {
     const id = await saveBranching(noRetries(fixture('workflow-4-branching.json')));
-    const first = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 40 } });
-    const second = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 20 } });
+    const first = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { city: 'Delhi' } });
+    const second = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { city: 'Oslo' } });
     await waitForRun(first.body.runId);
     await waitForRun(second.body.runId);
 
@@ -210,8 +212,29 @@ describe('runs API', () => {
     expect(res.body.map((r) => r.id).sort()).toEqual([first.body.runId, second.body.runId].sort());
     for (const item of res.body) {
       expectApiShape(item);
-      expect(Object.keys(item).sort()).toEqual(['createdAt', 'error', 'finishedAt', 'id', 'startedAt', 'status']);
+      expect(Object.keys(item).sort()).toEqual([
+        'createdAt',
+        'error',
+        'finishedAt',
+        'id',
+        'startedAt',
+        'status',
+        'trigger',
+      ]);
+      expect(item.trigger).toBe('manual');
     }
+  });
+
+  it('POST a run ("run now"): the run is saved as trigger "manual" with no triggerKey', async () => {
+    const id = await saveBranching();
+    const res = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { city: 'Delhi' } });
+    expect(res.status).toBe(202);
+    await waitForRun(res.body.runId);
+
+    const detail = await request(app).get(`/api/runs/${res.body.runId}`);
+    expect(detail.status).toBe(200);
+    expect(detail.body.run.trigger).toBe('manual');
+    expect(Object.hasOwn(detail.body.run, 'triggerKey')).toBe(false);
   });
 
   it.each(['abc', 'unknown'])('GET a %s run id: 404', async (kind) => {
@@ -246,12 +269,18 @@ describe('errors', () => {
     expect(() => createApp()).toThrow(new TypeError('createApp needs a queue'));
   });
 
+  it('createApp without a trigger queue throws', () => {
+    expect(() => createApp({ queue: worker.queue })).toThrow(new TypeError('createApp needs a trigger queue'));
+  });
+
   it('queueing the run fails: 503 SERVICE_UNAVAILABLE, run stored failed, cause logged once with the password hidden', async () => {
     const id = await saveBranching();
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const broken = { add: vi.fn().mockRejectedValue(new Error('connect to redis://u:secret@x failed')) };
 
-    const res = await request(createApp({ queue: broken })).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 40 } });
+    const res = await request(createApp({ queue: broken, triggerQueue: worker.triggerQueue }))
+      .post(`/api/workflows/${id}/runs`)
+      .send({ input: { temperature: 40 } });
 
     expect(res.status).toBe(503);
     expect(res.body).toEqual({
@@ -268,7 +297,9 @@ describe('errors', () => {
     const queue = { add: vi.fn() };
     vi.spyOn(NodeRun, 'updateOne').mockResolvedValueOnce({ matchedCount: 0, modifiedCount: 0 });
 
-    const res = await request(createApp({ queue })).post(`/api/workflows/${id}/runs`).send({ input: { temperature: 40 } });
+    const res = await request(createApp({ queue, triggerQueue: worker.triggerQueue }))
+      .post(`/api/workflows/${id}/runs`)
+      .send({ input: { temperature: 40 } });
 
     expect(res.status).toBe(500);
     expect(res.body).toEqual({ error: { code: 'INTERNAL_ERROR', message: 'internal server error' } });
@@ -276,5 +307,75 @@ describe('errors', () => {
     expect(stored.status).toBe('failed');
     expect(log.mock.calls).toEqual([[`Error: run ${stored._id}: the trigger node "start" could not be claimed`]]);
     expect(queue.add).not.toHaveBeenCalled();
+  });
+});
+
+describe('cron schedules follow every save', () => {
+  const cronWorkflow = (pattern) => ({
+    name: 'Every five minutes',
+    nodes: [
+      { id: 'tick', type: 'cron', config: { pattern } },
+      { id: 'shape', type: 'transform', config: { mapping: { at: 'scheduledAt' } } },
+    ],
+    edges: [{ source: 'tick', target: 'shape' }],
+  });
+  const manualWorkflow = () => ({ ...cronWorkflow('* * * * *'), nodes: [{ id: 'tick', type: 'manual' }], edges: [] });
+  const scheduler = (id) => worker.triggerQueue.getJobScheduler(schedulerIdFor(id));
+
+  it('POST a cron workflow creates its scheduler', async () => {
+    const res = await request(app).post('/api/workflows').send(cronWorkflow('*/5 * * * *'));
+    expect(res.status).toBe(201);
+    expect(await scheduler(res.body.id)).toMatchObject({ pattern: '*/5 * * * *', name: TICK_JOB_NAME });
+  });
+
+  it('PUT with the same pattern leaves the scheduler alone; PUT to manual removes it', async () => {
+    const created = await request(app).post('/api/workflows').send(cronWorkflow('*/5 * * * *'));
+    const id = created.body.id;
+    const before = await scheduler(id);
+
+    const same = await request(app).put(`/api/workflows/${id}`).send(cronWorkflow('*/5 * * * *'));
+    expect(same.status).toBe(200);
+    expect((await scheduler(id)).next).toBe(before.next);
+
+    const manual = await request(app).put(`/api/workflows/${id}`).send(manualWorkflow());
+    expect(manual.status).toBe(200);
+    expect(await scheduler(id)).toBeUndefined();
+  });
+
+  it('PUT with a new pattern replaces it', async () => {
+    const created = await request(app).post('/api/workflows').send(cronWorkflow('*/5 * * * *'));
+    const res = await request(app).put(`/api/workflows/${created.body.id}`).send(cronWorkflow('0 9 * * 1'));
+    expect(res.status).toBe(200);
+    expect((await scheduler(created.body.id)).pattern).toBe('0 9 * * 1');
+  });
+
+  it('a sync failure after POST: 503 with the id and the PUT to retry; the workflow is saved, and that PUT creates the scheduler', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const brokenTriggers = {
+      getJobScheduler: vi.fn().mockRejectedValue(new Error('connect to redis://u:secret@x failed')),
+    };
+    const body = cronWorkflow('*/5 * * * *');
+
+    const res = await request(createApp({ queue: worker.queue, triggerQueue: brokenTriggers }))
+      .post('/api/workflows')
+      .send(body);
+
+    expect(res.status).toBe(503);
+    const [, id] = res.body.error.message.match(/^workflow ([0-9a-f]{24}) was saved/);
+    expect(res.body).toEqual({
+      error: {
+        code: 'SERVICE_UNAVAILABLE',
+        message: `workflow ${id} was saved, but its schedule could not be updated: update it again with PUT /api/workflows/${id}, or restart the server`,
+      },
+    });
+    expect(JSON.stringify(res.body)).not.toMatch(/secret|redis:/);
+    expect(log.mock.calls).toEqual([['Error: connect to redis://***@x failed']]);
+    expect(await Workflow.countDocuments()).toBe(1);
+    expect(await scheduler(id)).toBeUndefined();
+
+    const retry = await request(app).put(`/api/workflows/${id}`).send(body);
+    expect(retry.status).toBe(200);
+    expect(await scheduler(id)).toMatchObject({ pattern: '*/5 * * * *' });
+    expect(await Workflow.countDocuments()).toBe(1);
   });
 });

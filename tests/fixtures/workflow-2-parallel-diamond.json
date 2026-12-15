@@ -5,15 +5,23 @@
     { "id": "start", "type": "manual" },
     {
       "id": "fetchA",
-      "type": "transform",
-      "description": "Stand-in for HTTP Request A (real node in Milestone 8).",
-      "config": { "mapping": { "product": "product" }, "set": { "source": "supplierA", "price": 120 } }
+      "type": "httpRequest",
+      "description": "Asks supplier A (mock API) for the price of the product in the run input.",
+      "config": {
+        "method": "GET",
+        "url": "http://127.0.0.1:4001/supplier-a/price",
+        "query": { "product": "product" }
+      }
     },
     {
       "id": "fetchB",
-      "type": "transform",
-      "description": "Stand-in for HTTP Request B (real node in Milestone 8).",
-      "config": { "mapping": { "product": "product" }, "set": { "source": "supplierB", "price": 110 } }
+      "type": "httpRequest",
+      "description": "Asks supplier B (mock API) for the same price, in parallel with fetchA.",
+      "config": {
+        "method": "GET",
+        "url": "http://127.0.0.1:4001/supplier-b/price",
+        "query": { "product": "product" }
+      }
     },
     { "id": "merge", "type": "merge" },
     {
@@ -21,20 +29,17 @@
       "type": "transform",
       "config": {
         "mapping": {
-          "product": "outputs.fetchA.product",
-          "priceA": "outputs.fetchA.price",
-          "priceB": "outputs.fetchB.price"
+          "product": "outputs.fetchA.body.product",
+          "priceA": "outputs.fetchA.body.price",
+          "priceB": "outputs.fetchB.body.price"
         }
       }
     },
     {
       "id": "notify",
-      "type": "transform",
-      "description": "Stand-in for Send Email (real node in Milestone 8).",
-      "config": {
-        "mapping": { "product": "product", "priceA": "priceA", "priceB": "priceB" },
-        "set": { "subject": "Price check" }
-      }
+      "type": "sendEmail",
+      "description": "Emails the team both prices.",
+      "config": { "to": "ops@example.com", "subject": "Price check" }
     }
   ],
   "edges": [

@@ -5,28 +5,32 @@
     { "id": "start", "type": "manual" },
     {
       "id": "weather",
-      "type": "transform",
-      "description": "Stand-in for HTTP Request to the mock weather API (real node in Milestone 8). For now the temperature comes from the run input.",
-      "config": { "mapping": { "city": "city", "temperature": "temperature" } }
+      "type": "httpRequest",
+      "description": "Asks the mock weather API for the city in the run input. An unknown city is a 404, which fails the node at once.",
+      "config": {
+        "method": "GET",
+        "url": "http://127.0.0.1:4001/weather",
+        "query": { "city": "city" }
+      }
     },
     {
       "id": "isHot",
       "type": "conditional",
-      "config": { "path": "temperature", "operator": "gt", "value": 35 }
+      "config": { "path": "body.temperature", "operator": "gt", "value": 35 }
     },
     {
       "id": "alert",
-      "type": "transform",
-      "description": "Stand-in for Send Email (real node in Milestone 8).",
-      "config": {
-        "mapping": { "city": "city", "temperature": "temperature" },
-        "set": { "subject": "Heat alert" }
-      }
+      "type": "sendEmail",
+      "description": "Emails the team a heat alert with the weather response.",
+      "config": { "to": "ops@example.com", "subject": "Heat alert" }
     },
     {
       "id": "normalLog",
       "type": "transform",
-      "config": { "mapping": { "city": "city" }, "set": { "status": "normal" } }
+      "config": {
+        "mapping": { "city": "body.city", "temperature": "body.temperature" },
+        "set": { "status": "normal" }
+      }
     }
   ],
   "edges": [
