@@ -1078,3 +1078,142 @@ describe('job handler: dead-letter queue', () => {
     expect((await Run.findById(runId).lean()).status).toBe('failed');
   });
 });
+
+describe('job handler: log lines', () => {
+  const messagesOf = (doc) => doc.logs.map((line) => line.message);
+  const levelsOf = (doc) => doc.logs.map((line) => line.level);
+  const throwingFlaky = (make) => ({ ...executors, flaky: { ...executors.flaky, execute: () => { throw make(); } } });
+
+  async function firstJobsDone(handle, queue) {
+    await handle(queue.waiting.shift());
+    return queue.waiting.shift();
+  }
+
+  it('fixture 1: every node logs queued, started, success, each at its own field, and the run logs start and end', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: { ...noSleep(), ...testServices() } });
+    const input = { orderId: 'A1', customer: { email: 'a@example.com' }, amount: 10 };
+    const runId = await setupQueuedRun(fixture('workflow-1-linear-basics.json'), input, queue);
+
+    await drain(handle, queue);
+
+    const nodes = await nodesOf(runId);
+    for (const id of ['start', 'shape', 'wait', 'saveOrder', 'notify']) {
+      const node = nodes[id];
+      const queued = id === 'wait' ? 'queued, waits 2000 ms' : 'queued';
+      expect(node.logCount).toBe(3);
+      expect(node.logs).toEqual([
+        { at: node.queuedAt, level: 'info', message: queued },
+        { at: node.startedAt, level: 'info', message: 'attempt 1 of 4 started' },
+        { at: node.finishedAt, level: 'info', message: 'success', preview: JSON.stringify(node.output) },
+      ]);
+    }
+    expect(nodes.start.logs[2].preview).toBe(JSON.stringify(input));
+    expect(nodes.shape.logs[2].preview).toBe('{"orderId":"A1","email":"a@example.com","amount":10}');
+
+    const run = await Run.findById(runId).lean();
+    expect(run.logCount).toBe(2);
+    expect(run.logs).toEqual([
+      { at: run.startedAt, level: 'info', message: 'run started (trigger: manual)' },
+      { at: run.finishedAt, level: 'info', message: 'run success' },
+    ]);
+  });
+
+  it('a Flaky retry logs each failed attempt as a warning, then the attempt that succeeds', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 2 }), { orderId: 'A1' }, queue);
+    const flakyJob = await firstJobsDone(handle, queue);
+
+    await handle(attemptOf(flakyJob, 0)).catch(() => {});
+    await handle(attemptOf(flakyJob, 1)).catch(() => {});
+    await handle(attemptOf(flakyJob, 2));
+    await drain(handle, queue);
+
+    const flaky = (await nodesOf(runId)).flaky;
+    expect(messagesOf(flaky)).toEqual([
+      'queued',
+      'attempt 1 of 4 started',
+      'attempt 1 of 4 failed, retrying: Error: Flaky: planned failure (attempt 1 of 2)',
+      'attempt 2 of 4 started',
+      'attempt 2 of 4 failed, retrying: Error: Flaky: planned failure (attempt 2 of 2)',
+      'attempt 3 of 4 started',
+      'success',
+    ]);
+    expect(levelsOf(flaky)).toEqual(['info', 'info', 'warn', 'info', 'warn', 'info', 'info']);
+    expect(flaky.logCount).toBe(7);
+  });
+
+  it('all attempts failing: the last attempt logs "failed" as an error, the child "skipped", the run "run failed"', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 99 }), null, queue);
+    const flakyJob = await firstJobsDone(handle, queue);
+
+    for (const attemptsMade of [0, 1, 2]) await handle(attemptOf(flakyJob, attemptsMade)).catch(() => {});
+    await handle(attemptOf(flakyJob, 3));
+
+    const nodes = await nodesOf(runId);
+    expect(messagesOf(nodes.flaky).slice(-2)).toEqual([
+      'attempt 4 of 4 started',
+      'failed: Error: Flaky: planned failure (attempt 4 of 99)',
+    ]);
+    expect(nodes.flaky.logs.at(-1)).toMatchObject({ level: 'error', at: nodes.flaky.finishedAt });
+    expect(messagesOf(nodes.flaky).filter((m) => m.includes('retrying'))).toHaveLength(3);
+    expect(nodes.after.logs).toEqual([{ at: nodes.after.finishedAt, level: 'info', message: 'skipped' }]);
+
+    const run = await Run.findById(runId).lean();
+    expect(run.logs.at(-1)).toEqual({ at: run.finishedAt, level: 'error', message: 'run failed' });
+  });
+
+  it('a PermanentNodeError logs one "failed" line on attempt 1 of 4, with no retry line', async () => {
+    const queue = fakeQueue();
+    const registry = throwingFlaky(() => new PermanentNodeError('HTTP 404'));
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), registry, services: noSleep() });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 99 }), null, queue);
+    const flakyJob = await firstJobsDone(handle, queue);
+
+    await handle(flakyJob);
+
+    const nodes = await nodesOf(runId);
+    expect(messagesOf(nodes.flaky)).toEqual(['queued', 'attempt 1 of 4 started', 'failed: PermanentNodeError: HTTP 404']);
+    expect(messagesOf(nodes.after)).toEqual(['skipped']);
+  });
+
+  it('a 2000-character error is cut to 500 characters in the log line, while the error field keeps all of it', async () => {
+    const queue = fakeQueue();
+    const long = 'e'.repeat(2000);
+    const handle = createJobHandler({
+      queue,
+      deadLetters: fakeQueue(),
+      registry: throwingFlaky(() => new PermanentNodeError(long)),
+      services: noSleep(),
+    });
+    const runId = await setupQueuedRun(flakyChain({ failTimes: 99 }), null, queue);
+    await handle(await firstJobsDone(handle, queue));
+
+    const flaky = (await nodesOf(runId)).flaky;
+    expect(flaky.error.message).toBe(long);
+    const line = flaky.logs.at(-1).message;
+    expect(line).toHaveLength(500);
+    expect(line.startsWith('failed: PermanentNodeError: eee')).toBe(true);
+    expect(line.endsWith('…')).toBe(true);
+  });
+
+  it('handling every job again after the run finished adds no line anywhere', async () => {
+    const queue = fakeQueue();
+    const handle = createJobHandler({ queue, deadLetters: fakeQueue(), services: noSleep() });
+    const runId = await setupQueuedRun(twoLeaves, null, queue);
+    await drain(handle, queue);
+    const countsBefore = Object.fromEntries(Object.entries(await nodesOf(runId)).map(([id, n]) => [id, n.logCount]));
+    const runBefore = await Run.findById(runId).lean();
+    expect(runBefore.status).toBe('success');
+
+    for (const job of [...queue.all]) await handle(job);
+
+    const countsAfter = Object.fromEntries(Object.entries(await nodesOf(runId)).map(([id, n]) => [id, n.logCount]));
+    expect(countsAfter).toEqual(countsBefore);
+    expect(countsAfter).toEqual({ start: 3, a: 3, b: 3 });
+    expect((await Run.findById(runId).lean()).logs).toEqual(runBefore.logs);
+  });
+});

@@ -1,6 +1,7 @@
 import { Run } from '../server/models/run.js';
 import { NodeRun } from '../server/models/nodeRun.js';
 import { hideCredentials } from '../server/db.js';
+import { logEntry, pushLog } from '../server/models/logEntry.js';
 import { addNodeJob, addDeadLetter, jobIdFor } from '../server/queue.js';
 import { prepareWorkflow } from '../shared/engine.js';
 import { finalRunStatus } from '../shared/steps.js';
@@ -56,10 +57,11 @@ export function createRecovery({
     return !(trigger.state === NodeState.PENDING && trigger.queuedAt == null);
   }
 
-  async function failRun(runId, error) {
+  async function failRun(runId, error, message) {
+    const finishedAt = new Date();
     const result = await Run.updateOne(
       { _id: runId, status: 'running' },
-      { $set: { status: 'failed', error, finishedAt: new Date() } },
+      pushLog({ $set: { status: 'failed', error, finishedAt } }, logEntry('error', message, { at: finishedAt })),
       CONDITIONAL,
     );
     return result.matchedCount === 1;
@@ -79,7 +81,8 @@ export function createRecovery({
   async function hardGiveUp(runId, node, nodeRun, actions) {
     const meta = { runId, nodeId: node.id };
     const message = `node "${node.id}": gave up after ${MAX_RECOVERIES} recoveries`;
-    if (!(await failRun(runId, recoveryError(message)))) return;
+    const line = `recovery: gave up on node "${node.id}" after ${MAX_RECOVERIES} recoveries, run failed`;
+    if (!(await failRun(runId, recoveryError(message), line))) return;
     actions.push({ runId: String(runId), nodeId: node.id, action: 'run-given-up' });
     logger.error(`recovery: run ${runId}: ${message}, run failed`, meta);
     if (nodeRun.state !== NodeState.FAILED) return;
@@ -91,11 +94,17 @@ export function createRecovery({
   }
 
   async function giveUpOnNode(runId, node, job, actions) {
-    const reason = job.failedReason || 'no reason given';
+    const reason = hideCredentials(job.failedReason || 'no reason given');
     const error = recoveryError(`gave up after ${MAX_RECOVERIES} recoveries: ${reason}`);
+    const finishedAt = new Date();
     await NodeRun.updateOne(
       { runId, nodeId: node.id, state: { $in: [NodeState.PENDING, NodeState.RUNNING] } },
-      { $set: { state: NodeState.FAILED, error, lastError: error, finishedAt: new Date() } },
+      pushLog(
+        { $set: { state: NodeState.FAILED, error, lastError: error, finishedAt } },
+        logEntry('error', `recovery: gave up after ${MAX_RECOVERIES} recoveries, failed: ${reason}`, {
+          at: finishedAt,
+        }),
+      ),
       CONDITIONAL,
     );
     actions.push({ runId: String(runId), nodeId: node.id, action: 'node-given-up' });
@@ -114,9 +123,12 @@ export function createRecovery({
 
     const job = await queue.getJob(jobId);
     if (!job) return false;
+    const claim = { $inc: { recoveries: 1 } };
     const claimed = await NodeRun.updateOne(
       { runId, nodeId: node.id, recoveries: seen === 0 ? { $in: [0, null] } : seen },
-      { $inc: { recoveries: 1 } },
+      seen < MAX_RECOVERIES
+        ? pushLog(claim, logEntry('warn', `recovery: retrying the failed job (${seen + 1} of ${MAX_RECOVERIES})`))
+        : claim,
       CONDITIONAL,
     );
     if (claimed.matchedCount === 0) return false;
@@ -157,9 +169,13 @@ export function createRecovery({
     }
 
     const status = finalRunStatus(states);
+    const finishedAt = new Date();
     const result = await Run.updateOne(
       { _id: runId, status: 'running' },
-      { $set: { status, finishedAt: new Date() } },
+      pushLog(
+        { $set: { status, finishedAt } },
+        logEntry('warn', `recovery: run ${status} (all nodes were final)`, { at: finishedAt }),
+      ),
       CONDITIONAL,
     );
     if (result.matchedCount === 0) return;
@@ -174,7 +190,7 @@ export function createRecovery({
 
     if (!hasStarted(graph, triggerId, nodeRuns)) {
       if (Date.now() - run.startedAt.getTime() < NEVER_STARTED_AFTER_MS) return;
-      if (await failRun(runId, recoveryError('run never started'))) {
+      if (await failRun(runId, recoveryError('run never started'), 'recovery: run never started, run failed')) {
         actions.push({ runId: String(runId), nodeId: null, action: 'run-never-started' });
         logger.error(`recovery: run ${runId}: never started, run failed`, { runId });
       }
@@ -191,6 +207,11 @@ export function createRecovery({
       if (jobState === 'unknown') {
         if (isFinal(nodeRun.state)) continue;
         await addNodeJob(queue, runId, node);
+        await NodeRun.updateOne(
+          { runId, nodeId, state: { $in: [NodeState.PENDING, NodeState.RUNNING] } },
+          pushLog({}, logEntry('warn', 'recovery: job added again (it was missing)')),
+          CONDITIONAL,
+        );
         actions.push({ runId: String(runId), nodeId, action: 'job-added' });
         logger.warn(`recovery: node ${nodeId}: job added again (it was missing)`, { runId, nodeId });
         continue;

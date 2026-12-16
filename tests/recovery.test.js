@@ -415,3 +415,179 @@ describe('recoverOnce: runs', () => {
       expect(await queue.getJobState(startJob)).toBe('unknown');
     }));
 });
+
+describe('recoverOnce: log lines', () => {
+  const messagesOf = (doc) => doc.logs.map((line) => line.message);
+  const leakyRegistry = {
+    ...executors,
+    transform: {
+      ...executors.transform,
+      execute() {
+        const err = new Error('connect to mongodb://user:secret@db failed');
+        err.name = 'UnrecoverableError';
+        throw err;
+      },
+    },
+  };
+
+  it('a job added again writes one warn line on its node, and a second pass writes none', () =>
+    withSetup(async ({ queue, recovery }) => {
+      const runId = await startTestRun(twoStep, queue);
+      await queue.remove(jobIdFor(runId, 'start'));
+
+      await recovery.recoverOnce();
+      await recovery.recoverOnce();
+
+      const start = await findNode(runId, 'start');
+      expect(messagesOf(start)).toEqual(['queued', 'recovery: job added again (it was missing)']);
+      expect(start.logs[1].level).toBe('warn');
+      expect(start.logCount).toBe(2);
+    }));
+
+  it('(d) the "job added again" line is not written once the node is final', () =>
+    withSetup(async ({ queue, recovery }) => {
+      const runId = await startTestRun(twoStep, queue);
+      await queue.remove(jobIdFor(runId, 'start'));
+      const realAdd = queue.add.bind(queue);
+      queue.add = async (...args) => {
+        const job = await realAdd(...args);
+        await NodeRun.updateOne({ runId, nodeId: 'start' }, { $set: { state: 'success', finishedAt: new Date() } });
+        return job;
+      };
+
+      try {
+        expect(await recovery.recoverOnce()).toEqual([action(runId, 'start', 'job-added')]);
+      } finally {
+        delete queue.add;
+      }
+
+      expect(messagesOf(await findNode(runId, 'start'))).toEqual(['queued']);
+    }));
+
+  it('a retry of a failed node (open point (a)) writes the retry line after its "failed" line', () =>
+    withSetup(async ({ queue, deadLetters, recovery, startWorker }) => {
+      await startWorker({ workerDeadLetters: failingOnce(deadLetters) });
+      const runId = await startTestRun(flakyChain, queue);
+      await waitForJobState(queue, jobIdFor(runId, 'flaky'), 'failed');
+
+      await recovery.recoverOnce();
+      await waitForRun(runId);
+
+      const flaky = await findNode(runId, 'flaky');
+      expect(messagesOf(flaky)).toEqual([
+        'queued',
+        'attempt 1 of 1 started',
+        'failed: Error: Flaky: planned failure (attempt 1 of 99)',
+        'recovery: retrying the failed job (1 of 3)',
+      ]);
+      expect(flaky.logs.at(-1).level).toBe('warn');
+      expect(flaky.state).toBe('failed');
+      const run = await Run.findById(runId).lean();
+      expect(messagesOf(run)).toEqual(['run started (trigger: manual)', 'run failed']);
+    }), WORKER_TEST_MS);
+
+  it('(a) after a recovery retry the attempt numbers start again at 1 (resetAttemptsMade)', () =>
+    withSetup(async ({ queue, recovery, startWorker }) => {
+      await startWorker({ registry: unrecoverableLooking });
+      const runId = await startTestRun(boomChain, queue);
+      const boomJob = jobIdFor(runId, 'boom');
+      await waitForJobState(queue, boomJob, 'failed');
+      expect((await queue.getJob(boomJob)).attemptsMade).toBe(1);
+
+      expect(await recovery.recoverOnce()).toEqual([action(runId, 'boom', 'job-retried')]);
+      await waitForJobState(queue, boomJob, 'failed');
+
+      const failedAttempt = 'attempt 1 of 4 failed, retrying: UnrecoverableError: looks unrecoverable';
+      expect(messagesOf(await findNode(runId, 'boom'))).toEqual([
+        'queued',
+        'attempt 1 of 4 started',
+        failedAttempt,
+        'recovery: retrying the failed job (1 of 3)',
+        'attempt 1 of 4 started',
+        failedAttempt,
+      ]);
+    }), WORKER_TEST_MS);
+
+  it('soft give-up: failedReason is masked in error, lastError and the error line, with no "4 of 3" line', () =>
+    withSetup(async ({ queue, deadLetters, recovery, startWorker }) => {
+      await startWorker({ registry: leakyRegistry });
+      const runId = await startTestRun(boomChain, queue);
+      const boomJob = jobIdFor(runId, 'boom');
+      await waitForJobState(queue, boomJob, 'failed');
+      await NodeRun.updateOne({ runId, nodeId: 'boom' }, { $set: { recoveries: MAX_RECOVERIES } });
+
+      expect(await recovery.recoverOnce()).toEqual([action(runId, 'boom', 'node-given-up')]);
+      expect((await waitForRun(runId)).status).toBe('failed');
+
+      const masked = 'gave up after 3 recoveries: connect to mongodb://***@db failed';
+      const boom = await findNode(runId, 'boom');
+      expect(boom).toMatchObject({
+        state: 'failed',
+        error: { name: 'RecoveryError', message: masked },
+        lastError: { name: 'RecoveryError', message: masked },
+        recoveries: 4,
+      });
+      expect(boom.logs.at(-1)).toEqual({
+        at: boom.finishedAt,
+        level: 'error',
+        message: 'recovery: gave up after 3 recoveries, failed: connect to mongodb://***@db failed',
+      });
+      expect(messagesOf(boom).some((m) => m.includes('4 of 3'))).toBe(false);
+      expect(JSON.stringify(boom)).not.toContain('secret');
+      const [entry] = await deadLetters.getJobs(['waiting']);
+      expect(entry.data.error.message).toBe(masked);
+    }), WORKER_TEST_MS);
+
+  it('hard give-up: the run gets the error line, the final node gets no new line', () =>
+    withSetup(async ({ queue, recovery, startWorker }) => {
+      await startWorker({ workerDeadLetters: brokenDeadLetters });
+      const runId = await startTestRun(flakyChain, queue);
+      await waitForJobState(queue, jobIdFor(runId, 'flaky'), 'failed');
+      await NodeRun.updateOne({ runId, nodeId: 'flaky' }, { $set: { recoveries: MAX_RECOVERIES } });
+      const linesBefore = (await findNode(runId, 'flaky')).logCount;
+
+      expect(await recovery.recoverOnce()).toEqual([action(runId, 'flaky', 'run-given-up')]);
+
+      const run = await Run.findById(runId).lean();
+      expect(run.logs.at(-1)).toEqual({
+        at: run.finishedAt,
+        level: 'error',
+        message: 'recovery: gave up on node "flaky" after 3 recoveries, run failed',
+      });
+      expect((await findNode(runId, 'flaky')).logCount).toBe(linesBefore);
+    }), WORKER_TEST_MS);
+
+  it('never started: the run gets "recovery: run never started, run failed" as an error', () =>
+    withSetup(async ({ recovery }) => {
+      const runId = await startTestRun(twoStep, idleQueue);
+      await NodeRun.deleteMany({ runId });
+      await makeOld(runId);
+
+      await recovery.recoverOnce();
+
+      const run = await Run.findById(runId).lean();
+      expect(messagesOf(run)).toEqual(['run started (trigger: manual)', 'recovery: run never started, run failed']);
+      expect(run.logs[1]).toMatchObject({ at: run.finishedAt, level: 'error' });
+    }));
+
+  it('backstop: the run gets "recovery: run failed (all nodes were final)" as a warning', () =>
+    withSetup(async ({ recovery }) => {
+      const runId = await startTestRun(flakyChain, idleQueue);
+      const finishedAt = new Date('2026-01-01T00:00:00Z');
+      await NodeRun.updateOne({ runId, nodeId: 'start' }, { $set: { state: 'success', finishedAt } });
+      await NodeRun.updateOne(
+        { runId, nodeId: 'flaky' },
+        { $set: { state: 'failed', queuedAt: finishedAt, error: { name: 'Error', message: 'boom' }, attempts: 1, finishedAt } },
+      );
+      await NodeRun.updateOne({ runId, nodeId: 'after' }, { $set: { state: 'skipped', finishedAt } });
+
+      await recovery.recoverOnce();
+
+      const run = await Run.findById(runId).lean();
+      expect(run.logs.at(-1)).toEqual({
+        at: run.finishedAt,
+        level: 'warn',
+        message: 'recovery: run failed (all nodes were final)',
+      });
+    }));
+});
