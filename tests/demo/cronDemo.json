@@ -1,0 +1,19 @@
+{
+  "name": "Cron demo",
+  "description": "Demo for M9: a cron trigger every minute -> Transform. Sends no email and writes no records. Stop it with PUT tests/demo/cronDemoStopped.json.",
+  "nodes": [
+    {
+      "id": "tick",
+      "type": "cron",
+      "description": "Starts a run every minute (server local time). The run input is { scheduledAt, payload }.",
+      "config": { "pattern": "* * * * *", "payload": { "report": "demo" } }
+    },
+    {
+      "id": "summary",
+      "type": "transform",
+      "description": "Shows the planned time of the tick and the payload from the trigger config.",
+      "config": { "mapping": { "scheduledAt": "scheduledAt", "report": "payload.report" } }
+    }
+  ],
+  "edges": [{ "source": "tick", "target": "summary" }]
+}

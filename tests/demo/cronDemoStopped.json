@@ -1,0 +1,18 @@
+{
+  "name": "Cron demo",
+  "description": "Demo for M9: the cron demo with a manual trigger. Saving it with PUT removes the schedule; the workflow and its run history stay.",
+  "nodes": [
+    {
+      "id": "tick",
+      "type": "manual",
+      "description": "Manual trigger: no schedule any more."
+    },
+    {
+      "id": "summary",
+      "type": "transform",
+      "description": "Shows the planned time of the tick and the payload from the trigger config.",
+      "config": { "mapping": { "scheduledAt": "scheduledAt", "report": "payload.report" } }
+    }
+  ],
+  "edges": [{ "source": "tick", "target": "summary" }]
+}

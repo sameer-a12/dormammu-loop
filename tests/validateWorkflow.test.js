@@ -52,6 +52,30 @@ describe('validateWorkflow: the M9 cron demo files', () => {
   });
 });
 
+describe('validateWorkflow: the M10 stream demo file', () => {
+  const demo = JSON.parse(readFileSync(new URL('./demo/streamDemo.json', import.meta.url), 'utf8'));
+  const byId = (id) => demo.nodes.find((n) => n.id === id);
+
+  it('accepts the demo file', () => {
+    expect(validateWorkflow(demo)).toEqual([]);
+  });
+
+  it('Flaky fails twice and still succeeds: failTimes 2 is below its 4 attempts (retries 3)', () => {
+    const { failTimes, retries } = byId('flaky').config;
+    expect(failTimes).toBe(2);
+    expect(failTimes).toBeLessThan(retries + 1);
+  });
+
+  it('has no side effects: no email, HTTP request or database write', () => {
+    const types = demo.nodes.map((n) => n.type);
+    for (const type of ['sendEmail', 'httpRequest', 'databaseWrite']) expect(types).not.toContain(type);
+  });
+
+  it('waits 5 s in a Delay node', () => {
+    expect(byId('wait')).toMatchObject({ type: 'delay', config: { ms: 5000 } });
+  });
+});
+
 describe('validateWorkflow: returns the full list of problems', () => {
   it('reports a cycle, an unknown type and bad configs together', () => {
     const graph = {
@@ -235,5 +259,26 @@ describe('runWorkflow uses the same checks', () => {
 
     const err = await runWorkflow(fixture).catch((e) => e);
     expect(err).toBeInstanceOf(CycleError);
+  });
+});
+
+describe('validateWorkflow: node positions', () => {
+  const POSITION_ERROR = 'nodes[0]: "position" must be an object with finite numbers "x" and "y"';
+  const withStartPosition = (position) => {
+    const workflow = loadFixture('workflow-1-linear-basics.json');
+    workflow.nodes[0] = { ...workflow.nodes[0], position };
+    return workflow;
+  };
+
+  it('a valid position changes nothing', () => {
+    expect(validateWorkflow(withStartPosition({ x: -12.5, y: 300 }))).toEqual([]);
+  });
+
+  it.each([
+    ['NaN', { x: Number.NaN, y: 0 }],
+    ['Infinity', { x: 0, y: Number.POSITIVE_INFINITY }],
+    ['-Infinity', { x: Number.NEGATIVE_INFINITY, y: 0 }],
+  ])('rejects %s', (_label, position) => {
+    expect(validateWorkflow(withStartPosition(position))).toContain(POSITION_ERROR);
   });
 });
