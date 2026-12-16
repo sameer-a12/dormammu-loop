@@ -41,6 +41,10 @@ function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isPosition(value) {
+  return isPlainObject(value) && Number.isFinite(value.x) && Number.isFinite(value.y);
+}
+
 function quoteList(values) {
   return values.map((v) => `"${v}"`).join(', ');
 }
@@ -144,7 +148,10 @@ function checkShape(graphJson) {
       errors.push(`nodes: too many (${graphJson.nodes.length}, max ${MAX_NODES})`);
     }
     graphJson.nodes.forEach((node, i) => {
-      if (!isNonEmptyString(node?.id)) return; 
+      if (isPlainObject(node) && node.position !== undefined && !isPosition(node.position)) {
+        errors.push(`nodes[${i}]: "position" must be an object with finite numbers "x" and "y"`);
+      }
+      if (!isNonEmptyString(node?.id)) return;
       const problem = checkNodeId(node.id);
       if (problem) errors.push(`nodes[${i}]: id "${node.id}" ${problem}`);
     });

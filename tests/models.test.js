@@ -36,10 +36,10 @@ describe('Workflow model', () => {
   });
 
   it('drops unknown fields (default strict mode)', async () => {
-    const saved = await Workflow.create({ name: 'x', nodes: [{ id: 'm', type: 'manual', position: { x: 1 } }], owner: 'bob' });
+    const saved = await Workflow.create({ name: 'x', nodes: [{ id: 'm', type: 'manual', color: 'red' }], owner: 'bob' });
     const found = await Workflow.findById(saved._id).lean();
     expect(found.owner).toBeUndefined();
-    expect(found.nodes[0].position).toBeUndefined();
+    expect(found.nodes[0].color).toBeUndefined();
   });
 
   it.each([

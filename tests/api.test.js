@@ -150,6 +150,80 @@ describe('workflows API', () => {
   });
 });
 
+describe('node positions', () => {
+  const POSITION_ERROR = 'nodes[0]: "position" must be an object with finite numbers "x" and "y"';
+  const withPositions = (workflow) => ({
+    ...workflow,
+    nodes: workflow.nodes.map((node, i) => ({ ...node, position: { x: i * 200, y: 40.5 } })),
+  });
+  const positionsOf = (nodes) => Object.fromEntries(nodes.map((node) => [node.id, node.position]));
+
+  it('POST saves positions, GET returns them, PUT changes them', async () => {
+    const workflow = withPositions(fixture('workflow-4-branching.json'));
+    const created = await request(app).post('/api/workflows').send(workflow);
+    expect(created.status).toBe(201);
+    expect(positionsOf(created.body.nodes)).toEqual(positionsOf(workflow.nodes));
+
+    const one = await request(app).get(`/api/workflows/${created.body.id}`);
+    expect(positionsOf(one.body.nodes)).toEqual(positionsOf(workflow.nodes));
+
+    const moved = structuredClone(workflow);
+    moved.nodes[1].position = { x: -75, y: 999.25 };
+    const updated = await request(app).put(`/api/workflows/${created.body.id}`).send(moved);
+    expect(updated.status).toBe(200);
+    expect(positionsOf(updated.body.nodes)).toEqual(positionsOf(moved.nodes));
+    expect(positionsOf((await Workflow.findById(created.body.id).lean()).nodes)).toEqual(positionsOf(moved.nodes));
+  });
+
+  it('a node without a position is stored and returned with no position key', async () => {
+    const id = await saveBranching();
+    const raw = await Workflow.findById(id).lean();
+    for (const node of raw.nodes) expect(node).not.toHaveProperty('position');
+
+    const one = await request(app).get(`/api/workflows/${id}`);
+    for (const node of one.body.nodes) expect(node).not.toHaveProperty('position');
+  });
+
+  it("a run's snapshot keeps the positions", async () => {
+    const workflow = withPositions(fixture('workflow-4-branching.json'));
+    const id = await saveBranching(workflow);
+
+    const start = await request(app).post(`/api/workflows/${id}/runs`).send({ input: { city: 'Delhi' } });
+    expect(start.status).toBe(202);
+    const { run } = await waitForRun(start.body.runId);
+    expect(positionsOf(run.snapshot.nodes)).toEqual(positionsOf(workflow.nodes));
+  });
+
+  it.each([
+    ['a string', 'a'],
+    ['null', null],
+    ['an array', [1, 2]],
+    ['no y', { x: 1 }],
+    ['a string x', { x: '1', y: 2 }],
+  ])('a position that is %s: 400 with the problem in details, nothing saved', async (_label, position) => {
+    const workflow = fixture('workflow-4-branching.json');
+    workflow.nodes[0] = { ...workflow.nodes[0], position };
+
+    const res = await request(app).post('/api/workflows').send(workflow);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatchObject({ code: 'BAD_REQUEST', message: 'invalid workflow' });
+    expect(res.body.error.details).toContain(POSITION_ERROR);
+    expect(await Workflow.countDocuments()).toBe(0);
+  });
+
+  it('a position of 1e400 (Infinity once the JSON is parsed): 400, nothing saved', async () => {
+    const workflow = fixture('workflow-4-branching.json');
+    workflow.nodes[0] = { ...workflow.nodes[0], position: { x: 123456789, y: 0 } };
+    const body = JSON.stringify(workflow).replace('123456789', '1e400');
+
+    const res = await request(app).post('/api/workflows').set('Content-Type', 'application/json').send(body);
+    expect(res.status).toBe(400);
+    expect(res.body.error.details).toContain(POSITION_ERROR);
+    expect(res.body.error.details).toContain('graph.nodes[0].position.x: Infinity is not allowed');
+    expect(await Workflow.countDocuments()).toBe(0);
+  });
+});
+
 describe('runs API', () => {
   it('POST a run: 202 with runId and Location, then it finishes with every node final', async () => {
     const id = await saveBranching();

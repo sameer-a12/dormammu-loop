@@ -1,11 +1,20 @@
 import mongoose from 'mongoose';
 const { Schema } = mongoose;
+const positionSchema = new Schema(
+  {
+    x: { type: Number, required: true },
+    y: { type: Number, required: true },
+  },
+  { _id: false },
+);
+
 export const nodeSchema = new Schema(
   {
     id: { type: String, required: true },
     type: { type: String, required: true },
     config: { type: Schema.Types.Mixed, default: () => ({}) },
     description: { type: String },
+    position: { type: positionSchema },
   },
   { _id: false, minimize: false },
 );
