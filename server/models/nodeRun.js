@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { NodeState } from '../../shared/nodeStates.js';
 import { errorSchema } from './run.js';
+import { logEntrySchema } from './logEntry.js';
 
 const { Schema } = mongoose;
 
@@ -19,6 +20,8 @@ const nodeRunSchema = new Schema(
     queuedAt: { type: Date, default: null },
     startedAt: { type: Date, default: null },
     finishedAt: { type: Date, default: null },
+    logs: { type: [logEntrySchema], default: [] },
+    logCount: { type: Number, default: 0, min: 0 },
   },
   { timestamps: true, minimize: false },
 );

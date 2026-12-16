@@ -414,3 +414,75 @@ describe('addNodeJob', () => {
     expect(await jobsOf(runId)).toEqual([]);
   });
 });
+
+describe('claim log lines', () => {
+  it('a won start claim writes one "queued" line, at the same time as queuedAt', async () => {
+    const runId = newId();
+    await seed(runId, 'A');
+
+    await claimAndEnqueue(queue, runId, node('A'));
+
+    const doc = await findNode(runId, 'A');
+    expect(doc.logCount).toBe(1);
+    expect(doc.logs).toEqual([{ at: doc.queuedAt, level: 'info', message: 'queued' }]);
+  });
+
+  it('a Delay node with ms > 0 says how long it waits; with ms 0 it is just "queued"', async () => {
+    const runId = newId();
+    await seed(runId, 'wait');
+    await seed(runId, 'now');
+
+    await claimAndEnqueue(queue, runId, delayNode('wait', 60_000));
+    await claimAndEnqueue(queue, runId, delayNode('now', 0));
+
+    expect((await findNode(runId, 'wait')).logs.map((line) => line.message)).toEqual(['queued, waits 60000 ms']);
+    expect((await findNode(runId, 'now')).logs.map((line) => line.message)).toEqual(['queued']);
+  });
+
+  it('a lost start claim writes no line', async () => {
+    const runId = newId();
+    await seed(runId, 'A');
+    await seed(runId, 'busy', { state: 'running' });
+    await claimAndEnqueue(queue, runId, node('A'));
+
+    expect(await claimAndEnqueue(queue, runId, node('A'))).toBe(false);
+    expect(await claimAndEnqueue(queue, runId, node('busy'))).toBe(false);
+
+    expect(await findNode(runId, 'A')).toMatchObject({ logCount: 1 });
+    expect(await findNode(runId, 'busy')).toMatchObject({ logs: [], logCount: 0 });
+  });
+
+  it('10 claims at the same time write exactly one line', async () => {
+    const runId = newId();
+    await seed(runId, 'merge');
+
+    await Promise.all(Array.from({ length: 10 }, () => claimAndEnqueue(queue, runId, node('merge'))));
+
+    const doc = await findNode(runId, 'merge');
+    expect(doc.logCount).toBe(1);
+    expect(doc.logs.map((line) => line.message)).toEqual(['queued']);
+  });
+
+  it('a won skip claim writes one "skipped" line, at the same time as finishedAt', async () => {
+    const runId = newId();
+    await seed(runId, 'cold');
+
+    await claimSkip(runId, 'cold');
+
+    const doc = await findNode(runId, 'cold');
+    expect(doc.logCount).toBe(1);
+    expect(doc.logs).toEqual([{ at: doc.finishedAt, level: 'info', message: 'skipped' }]);
+  });
+
+  it('a lost skip claim writes no line', async () => {
+    const runId = newId();
+    await seed(runId, 'A');
+    await claimAndEnqueue(queue, runId, node('A'));
+
+    expect(await claimSkip(runId, 'A')).toBe(false);
+
+    const doc = await findNode(runId, 'A');
+    expect(doc.logCount).toBe(1);
+    expect(doc.logs.map((line) => line.message)).toEqual(['queued']);
+  });
+});
