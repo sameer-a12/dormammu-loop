@@ -1,0 +1,34 @@
+{
+  "name": "Stream demo",
+  "description": "Demo for M10: watch a run live with curl.exe -N. Flaky fails twice, then succeeds; Delay waits 5 s; no email, no records.",
+  "nodes": [
+    {
+      "id": "start",
+      "type": "manual",
+      "description": "Starts the run with the input from \"run now\"."
+    },
+    {
+      "id": "flaky",
+      "type": "flaky",
+      "description": "Fails on attempts 1 and 2, succeeds on attempt 3 (retries 3 allows 4 attempts).",
+      "config": { "failTimes": 2, "retries": 3 }
+    },
+    {
+      "id": "wait",
+      "type": "delay",
+      "description": "A BullMQ delayed job: 5 s with no events.",
+      "config": { "ms": 5000 }
+    },
+    {
+      "id": "shape",
+      "type": "transform",
+      "description": "Marks the order as done.",
+      "config": { "set": { "done": true } }
+    }
+  ],
+  "edges": [
+    { "source": "start", "target": "flaky" },
+    { "source": "flaky", "target": "wait" },
+    { "source": "wait", "target": "shape" }
+  ]
+}
