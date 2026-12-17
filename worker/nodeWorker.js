@@ -311,15 +311,16 @@ export async function startWorker({
   allowLocalHttp = false,
   smtp = null,
   services,
+  manageDb = true,
 }) {
-  await connectDb(mongodbUri, { serverSelectionTimeoutMS });
+  if (manageDb) await connectDb(mongodbUri, { serverSelectionTimeoutMS });
 
   const queue = createQueue({ host: redisHost, port: redisPort, name: queueName });
   try {
     await checkRedis(queue, { host: redisHost, port: redisPort, timeoutMs: redisTimeoutMS });
   } catch (err) {
     await queue.close().catch(() => {});
-    await disconnectDb().catch(() => {});
+    if (manageDb) await disconnectDb().catch(() => {});
     throw err;
   }
 
@@ -360,7 +361,7 @@ export async function startWorker({
       .then(() => worker.close())
       .then(() => queue.close())
       .then(() => deadLetters.close())
-      .then(() => disconnectDb());
+      .then(() => (manageDb ? disconnectDb() : undefined));
     return stopping;
   }
 

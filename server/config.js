@@ -17,6 +17,7 @@ const URI_SCHEMES = ['mongodb://', 'mongodb+srv://'];
 const DEFAULT_SMTP_HOST = 'smtp-relay.brevo.com';
 const DEFAULT_SMTP_PORT = 587;
 const SMTP_REQUIRED = ['SMTP_USER', 'SMTP_PASS', 'EMAIL_FROM'];
+const BASIC_AUTH_VARS = ['BASIC_AUTH_USER', 'BASIC_AUTH_PASS'];
 
 function readWholeNumber(env, name, fallback, min, max, problems) {
   const raw = env[name]?.trim();
@@ -56,6 +57,21 @@ function readSmtp(env, problems) {
   });
 }
 
+function readBasicAuth(env, problems) {
+  const values = Object.fromEntries(BASIC_AUTH_VARS.map((name) => [name, env[name]?.trim() ?? '']));
+  const missing = BASIC_AUTH_VARS.filter((name) => values[name] === '');
+  if (missing.length === BASIC_AUTH_VARS.length) return null;
+  if (missing.length > 0) {
+    problems.push(`Basic Auth is partly configured, missing: ${missing.join(', ')}`);
+    return null;
+  }
+  if (values.BASIC_AUTH_USER.includes(':')) {
+    problems.push('BASIC_AUTH_USER must not contain ":"');
+    return null;
+  }
+  return Object.freeze({ user: values.BASIC_AUTH_USER, pass: values.BASIC_AUTH_PASS });
+}
+
 export function loadConfig(env = process.env) {
   const problems = [];
 
@@ -81,7 +97,17 @@ export function loadConfig(env = process.env) {
 
   const allowLocalHttp = readBoolean(env, 'ALLOW_LOCAL_HTTP', problems);
   const smtp = readSmtp(env, problems);
+  const basicAuth = readBasicAuth(env, problems);
 
   if (problems.length > 0) throw new ConfigError(problems);
-  return Object.freeze({ port, mongodbUri, redisHost, redisPort, workerConcurrency, allowLocalHttp, smtp });
+  return Object.freeze({
+    port,
+    mongodbUri,
+    redisHost,
+    redisPort,
+    workerConcurrency,
+    allowLocalHttp,
+    smtp,
+    basicAuth,
+  });
 }

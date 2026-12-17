@@ -40,8 +40,11 @@ export async function startServer({
   redisTimeoutMS = REDIS_TIMEOUT_MS,
   queueName = QUEUE_NAME,
   triggerQueueName = TRIGGER_QUEUE_NAME,
+  basicAuth = null,
+  clientDir = null,
+  manageDb = true,
 }) {
-  await connectDb(mongodbUri, { serverSelectionTimeoutMS });
+  if (manageDb) await connectDb(mongodbUri, { serverSelectionTimeoutMS });
 
   const redis = { host: redisHost, port: redisPort };
   const queue = createQueue({ ...redis, name: queueName, failFast: true });
@@ -49,7 +52,7 @@ export async function startServer({
   async function undoStart() {
     await queue.close().catch(() => {});
     await triggerQueue.close().catch(() => {});
-    await disconnectDb().catch(() => {});
+    if (manageDb) await disconnectDb().catch(() => {});
   }
 
   const streams = createStreamSet();
@@ -62,7 +65,7 @@ export async function startServer({
     } catch (err) {
       throw new ScheduleSyncError(err);
     }
-    server = http.createServer(createApp({ queue, triggerQueue, streams }));
+    server = http.createServer(createApp({ queue, triggerQueue, streams, basicAuth, clientDir }));
     await listen(server, port);
   } catch (err) {
     await undoStart();
@@ -78,7 +81,7 @@ export async function startServer({
     await closed;
     await queue.close();
     await triggerQueue.close();
-    await disconnectDb();
+    if (manageDb) await disconnectDb();
   }
 
   function stop() {

@@ -23,6 +23,7 @@ describe('loadConfig', () => {
       workerConcurrency: 5,
       allowLocalHttp: false,
       smtp: null,
+      basicAuth: null,
     });
   });
 
